@@ -13,11 +13,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
-from tenon.core.context.tokens import (
-    count_tokens,
-    estimate_text_tokens,
-    is_cjk,
-)
+from tenon.core.context.tokens import estimate_message_tokens, estimate_text_tokens
 from tenon.core.contracts.messages import Message
 
 BudgetStatus = Literal["estimate", "uncertain"]
@@ -94,22 +90,6 @@ def _estimate_text_tokens(value: str) -> int:
     return estimate_text_tokens(value)
 
 
-def _estimate_message_tokens(message: Message) -> int:
-    """Aggregate the message's characters, then apply one estimation rule.
-
-    Dividing once per message (instead of once per field) keeps pure-ASCII
-    results byte-identical to the legacy `chars // 4` implementation.
-    """
-    parts = [message.content]
-    for call in message.tool_calls:
-        parts.append(call.name)
-        parts.append(json.dumps(call.args, ensure_ascii=False, sort_keys=True))
-    text = "".join(parts)
-    cjk = sum(1 for character in text if is_cjk(character))
-    wide = sum(1 for character in text if ord(character) >= 0x80 and not is_cjk(character))
-    return count_tokens(len(text) - cjk - wide, cjk, wide)
-
-
 def _estimate_tool_definition_tokens(definition: Mapping[str, Any]) -> int:
     serialized = json.dumps(
         dict(definition), ensure_ascii=False, sort_keys=True, separators=(",", ":")
@@ -125,10 +105,10 @@ def estimate_context_budget(request: ContextBudgetInput) -> ContextBudgetSnapsho
         _estimate_tool_definition_tokens(definition) for definition in request.tool_definitions
     )
     conversation_tokens = sum(
-        _estimate_message_tokens(message) for message in request.messages if message.role != "tool"
+        estimate_message_tokens(message) for message in request.messages if message.role != "tool"
     )
     tool_result_tokens = sum(
-        _estimate_message_tokens(message) for message in request.messages if message.role == "tool"
+        estimate_message_tokens(message) for message in request.messages if message.role == "tool"
     )
     input_tokens = (
         system_prompt_tokens + tool_definitions_tokens + conversation_tokens + tool_result_tokens

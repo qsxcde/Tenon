@@ -14,10 +14,15 @@ documented approximation.
 
 from __future__ import annotations
 
+import json
+
+from tenon.core.contracts.messages import Message
+
 __all__ = [
     "ASCII_CHARS_PER_TOKEN",
     "WIDE_CHARS_PER_TOKEN",
     "count_tokens",
+    "estimate_message_tokens",
     "estimate_text_tokens",
     "is_cjk",
 ]
@@ -76,3 +81,24 @@ def estimate_text_tokens(value: str) -> int:
         else:
             wide += 1
     return count_tokens(other, cjk, wide)
+
+
+def estimate_message_tokens(message: Message) -> int:
+    """Estimate one message with the single rule shared by budget and compaction.
+
+    Request budgeting and compaction targeting must agree on this number: two
+    different coefficients would make the compaction target disagree with the
+    preflight decision it is meant to satisfy.  Tool arguments are serialized
+    with sorted keys so the estimate is independent of insertion order.
+
+    Dividing once per message (instead of once per field) keeps pure-ASCII
+    results identical to the legacy ``chars // 4`` implementation.
+    """
+    parts = [message.content]
+    for call in message.tool_calls:
+        parts.append(call.name)
+        parts.append(json.dumps(call.args, ensure_ascii=False, sort_keys=True))
+    text = "".join(parts)
+    cjk = sum(1 for character in text if is_cjk(character))
+    wide = sum(1 for character in text if ord(character) >= 0x80 and not is_cjk(character))
+    return count_tokens(len(text) - cjk - wide, cjk, wide)

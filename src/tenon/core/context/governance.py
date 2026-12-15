@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import copy
 
-from tenon.core.context.budget import _estimate_message_tokens
+from tenon.core.context.tokens import estimate_message_tokens
 from tenon.core.contracts.messages import (
     Message,
     OutputCompleteness,
@@ -42,14 +42,14 @@ def govern_tool_messages(messages: list[Message], budget) -> list[Message]:
     remaining_tools = len(tools)
     replacements: dict[str, Message] = {}
     for message in tools:
-        current_tokens = _estimate_message_tokens(message)
+        current_tokens = estimate_message_tokens(message)
         allocation = max(1, remaining // remaining_tools) if remaining else 0
         if current_tokens <= allocation:
             replacement = clone_message(message)
         else:
             replacement = _crop_tool_message(message, allocation)
         replacements[message.id] = replacement
-        remaining = max(0, remaining - _estimate_message_tokens(replacement))
+        remaining = max(0, remaining - estimate_message_tokens(replacement))
         remaining_tools -= 1
     return [replacements.get(message.id, clone_message(message)) for message in messages]
 
@@ -98,14 +98,14 @@ def _fit_cropped_content(summary: str, body: str, allocation: int) -> str:
     """
     if allocation <= 0:
         return OMITTED
-    if _estimate_message_tokens(Message(role="tool", content=CROP_SUFFIX)) > allocation:
+    if estimate_message_tokens(Message(role="tool", content=CROP_SUFFIX)) > allocation:
         return OMITTED
     low, high = 0, len(body)
     best = f"{summary}{CROP_SUFFIX}"
     while low <= high:
         middle = (low + high) // 2
         candidate = f"{summary}\n{body[:middle]}{CROP_SUFFIX}"
-        if _estimate_message_tokens(Message(role="tool", content=candidate)) <= allocation:
+        if estimate_message_tokens(Message(role="tool", content=candidate)) <= allocation:
             best = candidate
             low = middle + 1
         else:

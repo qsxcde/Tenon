@@ -7,6 +7,7 @@
 import pytest
 
 from tenon.core.context.budget import ContextBudgetSnapshot
+from tenon.core.context.tokens import estimate_message_tokens
 from tenon.core.contracts.messages import Message, ToolCall
 from tenon.session.compaction import (
     DEFAULT_BUDGET_TOKENS,
@@ -47,6 +48,18 @@ def test_estimate_tokens_counts_tool_calls_and_output():
     assert tokens > estimate_tokens(_msg("assistant", "说明"))  # 参数计入
     tool_out = _msg("tool", "x" * 30000, tool_call_id="c1")  # bash 输出 30k 字符
     assert estimate_tokens(tool_out) == 7500  # 工具输出是大头
+
+
+def test_estimate_tokens_matches_shared_message_estimator():
+    """压缩与请求预算必须读同一个估算函数,防止两份系数漂移。"""
+    call = ToolCall(id="c1", name="bash", args={"z": "中文参数", "a": [1, 2, 3]})
+    messages = [
+        _msg("user", "重构这个函数"),
+        _msg("assistant", "先看实现", tool_calls=[call]),
+        _msg("tool", "def f():\n    return 1\n" * 50, tool_call_id="c1"),
+    ]
+    for message in messages:
+        assert estimate_tokens(message) == estimate_message_tokens(message)
 
 
 # -- 切点 --------------------------------------------------------------------
