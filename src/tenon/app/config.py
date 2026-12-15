@@ -10,13 +10,13 @@ provider 专属配置各自住在 ``ai/providers/*`` 里(如 ``DeepSeekConfig``)
 from __future__ import annotations
 
 import logging
-import os
 import re
-import tempfile
 from pathlib import Path
 
 from pydantic import model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+from tenon.common.atomic_write import atomic_write_text
 
 from .config_migration import migrate_legacy_config
 
@@ -194,8 +194,8 @@ def write_env_key(provider: str, key: str, env_file: Path | None = None) -> Path
 
     - 键名约定 ``{provider.upper()}_API_KEY``(与 provider Config 的 env_prefix
       一致;未知 provider 名也可写,由调用方保证有效);
-    - 原子写:临时文件 + ``os.replace``,防崩溃半写;文件权限收紧 0600
-      (Windows 跳过,依赖用户主目录 ACL);
+    - 原子写经 ``tenon.common.atomic_write``(临时文件 + ``os.replace``,防崩溃半写);
+      文件权限收紧 0600(Windows 跳过,依赖用户主目录 ACL);
     - 空 key 拒绝(登录流程已拦截空值,此处兜底防御);
     - ``env_file`` 可注入(测试用),缺省 ``CONFIG_ENV_FILE``。
     """
@@ -216,17 +216,7 @@ def write_env_key(provider: str, key: str, env_file: Path | None = None) -> Path
             out.append(line)
     if not replaced:
         out.append(new_line)
-    fd, tmp_name = tempfile.mkstemp(dir=env_file.parent, prefix=".env.", suffix=".tmp")
-    tmp = Path(tmp_name)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            f.write("\n".join(out) + "\n")
-        if os.name != "nt":
-            os.chmod(tmp, 0o600)
-        os.replace(tmp, env_file)
-    except BaseException:
-        tmp.unlink(missing_ok=True)
-        raise
+    atomic_write_text(env_file, "\n".join(out) + "\n", fsync=False, mode=0o600)
     return env_file
 
 

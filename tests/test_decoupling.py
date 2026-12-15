@@ -5,6 +5,7 @@
 - `core/` 不 import config/tools/ai/session(横切解耦判据);
 - `session/` 不 import ai/tools/config(纵切解耦判据);
 - `ai/`、`tools/` 不反向依赖 core/session;
+- `common/` 是纯标准库叶子包,不 import 任何 `tenon.*` 业务层;
 - `app/tui/` 不 import ai/tools/config;具体引擎(textual)只允许出现在
   `tui/adapters/textual/` 引擎适配区(TuiBackend 端口解耦)。
 
@@ -47,6 +48,15 @@ def _forbidden_for(rel: str) -> list[str]:
         return ["tenon.config", "tenon.tools", "tenon.ai", "tenon.session"]
     if rel.startswith("session/"):
         return ["tenon.ai", "tenon.tools", "tenon.config"]
+    if rel.startswith("common/"):
+        return [
+            "tenon.app",
+            "tenon.core",
+            "tenon.session",
+            "tenon.ai",
+            "tenon.tools",
+            "tenon.config",
+        ]
     if rel.startswith("ai/"):
         return [
             "tenon.app",
@@ -142,6 +152,7 @@ def test_scan_has_content() -> None:
     assert any(r.startswith("session/") for r in rels)
     assert any(r.startswith("ai/") for r in rels)
     assert any(r.startswith("tools/") for r in rels)
+    assert any(r.startswith("common/") for r in rels)
     assert any(r.startswith("app/tui/") for r in rels)
 
 

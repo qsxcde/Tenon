@@ -11,12 +11,12 @@
 from __future__ import annotations
 
 import json
-import os
 import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
 
+from tenon.common.atomic_write import atomic_write_text
 from tenon.tools.shared.fsops import FsOps, LocalFsOps
 
 __all__ = ["CheckpointEntry", "CheckpointStore", "DEFAULT_MAX_CHECKPOINTS"]
@@ -154,7 +154,5 @@ class CheckpointStore:
                 (self._root / entry.blob).unlink(missing_ok=True)
         self._root.mkdir(parents=True, exist_ok=True)
         index = self._root / _INDEX_FILE
-        tmp = self._root / f"{_INDEX_FILE}.tmp"
         payload = "".join(json.dumps(entry.as_dict(), ensure_ascii=False) + "\n" for entry in kept)
-        tmp.write_text(payload, encoding="utf-8")
-        os.replace(tmp, index)
+        atomic_write_text(index, payload)

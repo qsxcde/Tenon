@@ -13,7 +13,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 PKG = ROOT / "src" / "tenon"
 
-LAYERS = ("app", "core", "session", "ai", "tools", "resources")
+LAYERS = ("app", "core", "session", "ai", "tools", "common", "resources")
 
 
 def layer_of(rel: Path) -> str:

@@ -6,15 +6,16 @@
 
 行 = 调用方，列 = 被依赖方；`✔` 允许，`✘` 禁止（由自动化测试强制），`—` 无此关系。
 
-| ↓ 依赖 → | core | session | ai | tools | app | 外部库 |
-| --- | --- | --- | --- | --- | --- | --- |
-| `core/` | — | ✘ | ✘ | ✘ | ✘ | 标准库 |
-| `session/` | ✔ | — | ✘ | ✘ | ✘ | 标准库 |
-| `ai/` | ✘ | ✘ | — | ✘ | ✘ | httpx、pydantic-settings |
-| `tools/` | ✘ | ✘ | ✘ | — | ✘ | pydantic、mcp（可选） |
-| `app/`（非 composition/TUI） | ✘ | ✘ | ✘ | ✘ | 同层 | pydantic-settings、textual（仅适配区） |
-| `app/composition/` + `app/container.py` + `app/main.py` | ✔ | ✔ | ✔ | ✔ | ✔ | 全部 |
-| `app/tui/`（非适配区） | 经端口 | ✘ | ✘ | ✘ | 同层 | 禁止 textual |
+| ↓ 依赖 → | common | core | session | ai | tools | app | 外部库 |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| `common/`（叶子层） | — | ✘ | ✘ | ✘ | ✘ | ✘ | 仅标准库 |
+| `core/` | ✔ | — | ✘ | ✘ | ✘ | ✘ | 标准库 |
+| `session/` | ✔ | ✔ | — | ✘ | ✘ | ✘ | 标准库 |
+| `ai/` | ✔ | ✘ | ✘ | — | ✘ | ✘ | httpx、pydantic-settings |
+| `tools/` | ✔ | ✘ | ✘ | ✘ | — | ✘ | pydantic、mcp（可选） |
+| `app/`（非 composition/TUI） | ✔ | ✘ | ✘ | ✘ | ✘ | 同层 | pydantic-settings、textual（仅适配区） |
+| `app/composition/` + `app/container.py` + `app/main.py` | ✔ | ✔ | ✔ | ✔ | ✔ | ✔ | 全部 |
+| `app/tui/`（非适配区） | ✔ | 经端口 | ✘ | ✘ | ✘ | 同层 | 禁止 textual |
 
 精确的禁止前缀来自 [`tests/test_decoupling.py`](../../tests/test_decoupling.py) 的 `_forbidden_for`：
 
@@ -22,6 +23,7 @@
 | --- | --- |
 | `core/` | `tenon.config`、`tenon.tools`、`tenon.ai`、`tenon.session` |
 | `session/` | `tenon.ai`、`tenon.tools`、`tenon.config` |
+| `common/` | `tenon.app`、`tenon.core`、`tenon.session`、`tenon.ai`、`tenon.tools`、`tenon.config` |
 | `ai/` | `tenon.app`、`tenon.core`、`tenon.session`、`tenon.tools` |
 | `tools/` | `tenon.core`、`tenon.session`、`tenon.ai`、`tenon.app` |
 | `app/`（根层与子包） | `tenon.core`、`tenon.session`、`tenon.ai`、`tenon.tools` |
@@ -51,13 +53,14 @@
 | 工具 | 检查内容 |
 | --- | --- |
 | [`tests/test_decoupling.py`](../../tests/test_decoupling.py) | 上表的层 import 规则；组合根存在性；core 不导出旧入口、core 子包不导入公共 façade；Textual 只在引擎适配区；composition 不导入 container façade；已删除 ai 模块不再被引用 |
+| [`tests/contracts/test_common_leaf.py`](../../tests/contracts/test_common_leaf.py) | `common/` 叶子包：导入顶层名必须是标准库、模块白名单、扫描非空 |
 | [`tests/contracts/test_app_package_layout.py`](../../tests/contracts/test_app_package_layout.py) | app 包布局：旧平铺模块必须不存在、规范模块可导入；TUI 各子包保持 Textual-free |
 | [`tests/contracts/test_tui_boundaries.py`](../../tests/contracts/test_tui_boundaries.py) | TUI 端口/状态/展示/命令边界 |
 | [`tests/contracts/test_ai_import_boundaries.py`](../../tests/contracts/test_ai_import_boundaries.py) | ai 层导入边界 |
 | [`tests/contracts/test_session_boundaries.py`](../../tests/contracts/test_session_boundaries.py)、`test_session_layout.py` | session 层边界与布局 |
 | [`tests/contracts/test_runtime_boundaries.py`](../../tests/contracts/test_runtime_boundaries.py)、`test_lifecycle_hook_boundaries.py` | 运行时与生命周期 Hook 边界（含 core 不导入具体 provider/tools/MCP/Skill/UI） |
 | [`tests/contracts/test_scale_limits.py`](../../tests/contracts/test_scale_limits.py) + `scripts/scale_scan.py` | 生产层单文件 ≤ 300 行、单函数 ≤ 80 行；豁免只能在 `COMPATIBILITY_EXCEPTIONS` 逐项登记 |
-| `scripts/type_scan.py` + `docs/type-baseline.json` | mypy 按 `core`/`ai`/`tools`/`session`/`app` 五层棘轮，任何一层错误数回升即失败 |
+| `scripts/type_scan.py` + `docs/type-baseline.json` | mypy 按 `common`/`core`/`ai`/`tools`/`session`/`app` 六层棘轮，任何一层错误数回升即失败 |
 
 ## 四、外部依赖
 
@@ -119,6 +122,7 @@ JSONL 持久化（session/store）      TUI / headless 消费
 | 安全规则 | `tools/security/*`（含 `permission_rules.py` 供 MCP/插件共用） | 分类是纯函数，裁定在 core 策略端口 |
 | 沙箱策略 | `tools/execution/sandbox.py` | 纯计划函数；受限策略无后端 fail-closed |
 | 写前快照 | `tools/shared/checkpoints.py` | 工具层基础设施，不进入会话持久化 |
+| 原子文本写入 | `common/atomic_write.py` | 会话索引、checkpoint 索引与 `~/.tenon/.env` 三处共用；各层不得再自建一份 |
 
 ## 六、资源所有权与生命周期
 

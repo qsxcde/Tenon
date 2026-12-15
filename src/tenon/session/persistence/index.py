@@ -3,12 +3,11 @@
 from __future__ import annotations
 
 import json
-import os
-import threading
 from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from tenon.common.atomic_write import atomic_write_text
 from tenon.session.persistence.codec import _derive_title
 from tenon.session.persistence.index_validation import validate_index
 from tenon.session.persistence.models import SessionRef
@@ -27,13 +26,11 @@ class SessionIndex:
         directory: Path,
         entry_iter: Callable[[Path], Iterator[dict[str, Any]]],
         lock_for: Callable[[str | Path], PathLock],
-        chmod_private: Callable[[Path], None],
         private_dir: Callable[[], None],
     ) -> None:
         self._directory = Path(directory)
         self._entry_iter = entry_iter
         self._lock_for = lock_for
-        self._chmod_private = chmod_private
         self._private_dir = private_dir
 
     @staticmethod
@@ -172,24 +169,8 @@ class SessionIndex:
     def _write_index(self, path: Path, index: dict[str, Any]) -> None:
         self._directory.mkdir(parents=True, exist_ok=True)
         self._private_dir()
-        index_path = self._index_path(path)
-        temp_path = index_path.with_name(
-            f".{index_path.name}.{os.getpid()}.{threading.get_ident()}.tmp"
-        )
-        try:
-            with temp_path.open("w", encoding="utf-8") as stream:
-                json.dump(index, stream, ensure_ascii=False, separators=(",", ":"))
-                stream.write("\n")
-                stream.flush()
-                os.fsync(stream.fileno())
-            self._chmod_private(temp_path)
-            os.replace(temp_path, index_path)
-            self._chmod_private(index_path)
-        finally:
-            try:
-                temp_path.unlink()
-            except OSError:
-                pass
+        payload = json.dumps(index, ensure_ascii=False, separators=(",", ":")) + "\n"
+        atomic_write_text(self._index_path(path), payload, fsync=True, mode=0o600)
 
     def invalidate(self, path: Path) -> None:
         try:

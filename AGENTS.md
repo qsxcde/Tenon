@@ -9,6 +9,7 @@
 - `src/tenon/session/`：会话状态、生命周期、JSONL 持久化、压缩和会话树。
 - `src/tenon/ai/`：模型提供商、客户端和传输层。
 - `src/tenon/tools/`：内置工具、MCP 工具、外部命令和基础设施适配。
+- `src/tenon/common/`：纯标准库叶子层工具（当前仅原子文本写入），只允许 import 标准库，禁止 import 任何 `tenon.*` 业务模块。
 - `src/tenon/resources/`：打包内置的提示词和技能。
 - `tests/`：测试代码，通常与源代码包结构对应；共享 pytest 夹具位于 `tests/conftest.py` 和 `tests/fixtures/`。
 - `docs/`：架构、测试和迭代文档；`openspec/`：规格说明和变更产物。
@@ -56,6 +57,7 @@ openspec validate --specs                                # 验证 OpenSpec 规�
 - `session/` 负责会话状态和持久化，不依赖 `ai`、`tools` 或 `config` 的具体实现。
 - `ai/` 负责模型和传输，不把 UI 行为或会话编排塞入提供商实现。
 - `tools/` 负责工具适配，不把工具细节泄漏到核心领域层。`tools/` 不得 import `core/`（由 `tests/test_decoupling.py` 强制），需要 core 契约的桥接只发生在 `app/composition/*`。
+- `common/` 是与具体层无关的纯标准库工具叶子层，准入条件是「被 ≥2 层使用、零状态」；各业务层都可依赖它，它不得反向依赖任何业务层。`tests/test_decoupling.py` 与 `tests/contracts/test_common_leaf.py` 强制该边界，新增模块须先登记。
 - Subagent 的领域规则（预算与硬上限、深度与配额、准入顺序、终态归因、委派槽位仲裁）位于 `core/subagent/`；子 Session 创建、事件发布与资源收尾等装配留在 `app/composition/subagent/`。应用层通过 `default_run_policy()` 读取这些默认值（包括深度上限与每父运行配额），不得自行写死常量或在 `delegate` 工具里另存一份会漂移的副本；配额计数与准入校验的时机虽在 `delegate` 工具边界执行，但取值必须来自 `core/subagent`。`tests/contracts/test_subagent_policy_ownership.py` 强制这一归属。
 - 配置、领域逻辑、外部适配和展示逻辑必须保持分离；跨层依赖只能沿既定方向流动。
 - 外部依赖应通过接口、协议或工厂注入；核心代码不得为了测试直接绑定真实网络、用户目录或外部进程。
@@ -68,7 +70,7 @@ openspec validate --specs                                # 验证 OpenSpec 规�
 - 公共函数、类和模块接口必须有清晰的类型注解；复杂类型应使用命名类型、数据类或协议提升可读性。
 - 注释说明设计原因、约束和取舍，不逐行复述代码。
 - 保持模块内聚，避免重复代码、隐式全局状态和无理由的魔法数字。
-- 规模约束是可执行门禁而非口头约定：`scripts/scale_scan.py` 扫描**全部生产层**（`app`/`core`/`session`/`ai`/`tools`）强制单文件 ≤ 300 行、单函数 ≤ 80 行，并由 `tests/contracts/test_scale_limits.py` 纳入 `unit or contract` 门禁。接近上限时必须按职责拆分，而不是继续向原文件追加代码。
+- 规模约束是可执行门禁而非口头约定：`scripts/scale_scan.py` 扫描**全部生产层**（`app`/`core`/`session`/`ai`/`tools`/`common`）强制单文件 ≤ 300 行、单函数 ≤ 80 行，并由 `tests/contracts/test_scale_limits.py` 纳入 `unit or contract` 门禁。接近上限时必须按职责拆分，而不是继续向原文件追加代码。
 - 规模豁免只允许通过 `scripts/scale_scan.py` 的 `COMPATIBILITY_EXCEPTIONS` 逐项登记文件路径与书面理由；未登记的文件超限会使 CI 失败。生成文件与第三方代码不进入扫描范围。
 - 当前 CI 的正确性检查在 `E9`、`F821`、`F841` 基础上启用导入排序（`I`）、现代化语法（`UP037`/`UP035`/`UP041`/`UP012`）、常见缺陷（`B004`/`B009`/`B010`）与部分 `SIM` 简化规则；`B904`、`SIM105`、`SIM102`、`B905`、`UP04x` 等需要人工判断的子规则暂未纳入，后续按批次接入。
 - 格式化门禁已确定并接入 CI：唯一方案是 `ruff format`（不引入 Black），行宽遵循 `pyproject.toml`，目前为 100 个字符；提交前运行 `uv run ruff format src tests evals scripts`，CI 用 `--check` 校验。

@@ -139,3 +139,15 @@ def test_undo_cli_without_checkpoints_reports_cleanly(tmp_path, capsys):
 
     assert _undo_cli([]) == 1
     assert "没有可恢复" in capsys.readouterr().err
+
+
+def test_index_rewrite_leaves_no_temporary_file(tmp_path):
+    target = tmp_path / "note.txt"
+    target.write_text("v1", encoding="utf-8")
+    store = CheckpointStore(tmp_path / "cp")
+
+    store.capture(target)
+
+    root = tmp_path / "cp"
+    assert (root / "index.jsonl").is_file()
+    assert [path.name for path in root.iterdir() if path.suffix == ".tmp"] == []

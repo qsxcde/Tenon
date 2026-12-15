@@ -2,6 +2,7 @@
   "layers": {
     "ai": 0,
     "app": 0,
+    "common": 0,
     "core": 0,
     "session": 0,
     "tools": 0

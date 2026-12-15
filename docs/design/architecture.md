@@ -170,6 +170,9 @@ tenon/
 │   │   ├── events/                    #   事件总线
 │   │   └── navigation/               #   会话树与分支导航
 │   │
+│   ├── common/                       # [叶子层] 纯标准库工具(仅 atomic_write)
+│   │   └── atomic_write.py           #   三处替换式写文件的唯一原子写实现
+│   │
 │   ├── tools/                        # [工具层] hexagonal ✅ 已落地
 │   │   ├── base.py                   #   AtomicTool 实现(由组合根适配为 AgentTool)
 │   │   ├── registry.py               #   make_tools 工厂(11 个内建工具,声明式 ToolSpec,cwd/ops/沙箱/快照注入)
@@ -216,6 +219,7 @@ tenon/
 | `core/` | 纯内存 Agent Runtime:上下文、循环、工具执行、生命周期状态与事件 | 不 import config / ai / tools / session |
 | `session/` | AgentSession 外壳、事件适配、持久化、分支与压缩 | 不 import ai / tools / config；父级 Subagent 记录有界且不复制 child transcript |
 | `tools/` | 工具层:原子工具 + 注册表 + 安全分类器 + 能力探测 + 共享设施 | 不 import 模型、编排;`shared/` 只被 tools 内部使用 |
+| `common/` | 跨层共享的纯标准库工具(原子文本写入) | 只允许标准库;不得 import 任何 `tenon.*` 业务层;新增模块需登记 |
 | `app/tui/` | 交互式终端(应用壳/组件/命令/后端端口) | application 只依赖 TuiBackend 端口;禁止 import textual(具体后端除外) |
 | `resources/` | 技能 / 提示词按需加载 | v0.3 skills 已启用 |
 
@@ -474,6 +478,7 @@ TUI:    app/main.py --tui → create_tui_app() → TuiApp.start()
 | `ai/` / `tools/` | config（工具层内部：`shared/`） | core、session |
 | `core/` | 只有自身 `ports`/契约 | config、ai、tools、session |
 | `session/` | core（ports/loop/events/messages）、事件总线 | ai、tools、config |
+| `common/` | 仅标准库 | 任何 `tenon.*` 业务层（app/core/session/ai/tools/config） |
 | `app/container.py` | 全部（唯一交汇点） | — |
 | `app/main.py` | container、session、bus | core、ai、tools（直接） |
 | `app/tui/` | session、core(events)、TUI state/presentation | ai、tools、config；textual 仅 `adapters/textual/` |
@@ -482,6 +487,7 @@ TUI:    app/main.py --tui → create_tui_app() → TuiApp.start()
 
 - `tools/` 禁止 import `core/` 是现行规则而非疏漏:具体工具在组合根经 `AgentToolAdapter` 挂载为 `AgentTool`,因此需要 core 契约的委派入口 `delegate` 属于 `app/composition/subagent/delegate_tool.py`,不下沉到 `tools/`。
 - Subagent 的**领域规则**位于 `core/subagent/`:`policy.py`(预算默认值与硬上限、深度与配额、诊断上限)、`admission.py`(准入顺序与终态归因)、`slots.py`(委派槽位登记与重复保护)。`app/composition/subagent/` 只保留子 Session 工厂、事件发布与资源收尾装配,并通过 `budget.py` 等模块复用 core 常量,不再维护第二份数值。
+- `common/` 不是新的一层依赖,而是纯标准库叶子层:只承载被 ≥2 层使用、零状态的工具(当前仅 `atomic_write.py`,供会话索引、checkpoint 索引与 `~/.tenon/.env` 三处替换式写入共用),各业务层都可依赖它,它不得反向 import 任何 `tenon.*`。`tests/contracts/test_common_leaf.py` 用 AST 校验其导入顶层名都属于标准库并维护模块白名单。
 - 规模、格式化与类型现在是可执行门禁:`scripts/scale_scan.py` + `tests/contracts/test_scale_limits.py` 覆盖全部生产层(≤300 行文件 / ≤80 行函数),`ruff format --check` 固化唯一格式化方案,`scripts/type_scan.py` + `docs/type-baseline.json` 以分层棘轮约束 mypy 债务。
 
 ### 8.2 全局不变量(改代码前必读)

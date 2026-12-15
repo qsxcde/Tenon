@@ -157,6 +157,7 @@ uv run tenon undo                     # LIFO 逐级恢复最近一次 write/edit
 | `session/` | 会话状态、JSONL 持久化、压缩、会话树 | `ai` `tools` `config` |
 | `ai/` | provider、模型目录、transport、错误分类 | `app` `core` `session` `tools` |
 | `tools/` | 原子工具、MCP、插件、安全分类、子进程与沙箱 | `core` `session` `ai` `app` |
+| `common/` | 跨层共享的纯标准库工具（原子文本写入） | 任何 `tenon.*` 业务层 |
 | `resources/` | 内建 prompts 与 skills | — |
 
 ```text
@@ -167,6 +168,7 @@ tenon/
 │   ├── session/      # 会话生命周期、persistence、compaction、navigation
 │   ├── ai/           # providers、catalog、model、transport、errors
 │   ├── tools/        # atomic、mcp、plugins、security、execution、shared
+│   ├── common/       # 原子文本写入（跨层纯标准库叶子包）
 │   └── resources/    # 内建 prompts 与 skills
 ├── tests/            # 按行为域分包，与源码层级对应
 ├── evals/            # 离线评测框架（python -m evals）

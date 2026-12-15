@@ -31,7 +31,6 @@ class JsonFileStore(
             self._directory,
             self._iter_entries,
             self._lock_for,
-            self._chmod_private,
             self._private_dir,
         )
 
