@@ -36,7 +36,7 @@
 | **可感知** | 会话过程以事件流暴露，CLI / TUI / 测试 / CI 都能订阅 |
 | **可测试** | 核心层零网络、零密钥即可运行，注入 `FakeClient` 即可跑通全量测试 |
 
-当前状态：`v0.7.0`（已发布）· 已完成的 [v0.8 收口](docs/iteration/v0.8.md)（未升版）· Python 3.12+ · 全量离线测试 **2213 passed** · 快速质量集 **2049 passed** · OpenSpec **25/25**。
+当前状态：`v0.7.0`（已发布）· 已完成的 [v0.8 收口](docs/iteration/v0.8.md)（未升版）· Python 3.12+ · 全量离线测试 **2246 passed** · 快速质量集 **2082 passed** · OpenSpec **26/26**。
 
 ## 核心特性
 
@@ -173,7 +173,7 @@ tenon/
 ├── tests/            # 按行为域分包，与源码层级对应
 ├── evals/            # 离线评测框架（python -m evals）
 ├── scripts/          # scale_scan / type_scan / release_check / benchmark_tui ...
-├── openspec/         # 25 份主规格与已归档变更（spec-driven）
+├── openspec/         # 26 份主规格与已归档变更（spec-driven）
 ├── docs/             # 架构、迭代记录、wiki、基准与发布文档
 ├── AGENTS.md         # 开发与协作规范
 └── CHANGELOG.md      # 面向使用者的版本记录

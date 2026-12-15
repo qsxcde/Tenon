@@ -8,7 +8,7 @@
 | # | 文档 | 内容 | 主要读者 |
 | --- | --- | --- | --- |
 | 01 | [项目总览](01-overview.md) | 定位、设计目标、能力与不做、技术栈、版本状态、目录结构 | 所有人 |
-| 02 | [整体架构](../design/architecture.md) | 两条正交轴、双层 loop、五层边界、核心契约、事件驱动、组合根（由 `docs/design/` 维护） | 所有人 |
+| 02 | [整体架构](../design/architecture.md) | 两条正交轴、双层 loop、分层边界（含 `common` 叶子层）、核心契约、事件驱动、组合根（由 `docs/design/` 维护） | 所有人 |
 | 03 | [运行方式与端到端数据流](03-runtime-flow.md) | 安装配置、CLI/TUI 启动、一次对话的完整生命周期、干预与会话管理 | 使用者 / 新成员 |
 | 04 | [core 层：Agent Runtime](04-core-layer.md) | 消息模型、端口、ReAct 循环、上下文治理、执行运行时、Subagent 策略 | 核心开发者 |
 | 05 | [session 层：会话与持久化](05-session-layer.md) | AgentSession、SessionManager、JSONL 格式、压缩、状态机、事件总线 | 核心开发者 |
@@ -35,10 +35,10 @@
 | 包名 / 版本 | `tenon` / `0.7.0` |
 | 语言 / 构建 | Python 3.12+ / `uv_build`（`uv` 管理依赖与虚拟环境） |
 | CLI 入口 | `tenon = "tenon.app.main:main"`（亦支持 `python -m tenon`） |
-| 分层 | `app` / `core` / `session` / `ai` / `tools` / `resources`，依赖单向流动 |
+| 分层 | `app` / `core` / `session` / `ai` / `tools` / `common` / `resources`，依赖单向流动 |
 | 编排 | 自研 ReAct（`core/orchestration/loop.py`），无 langchain/langgraph |
 | 持久化 | `~/.tenon/sessions/<id>.jsonl`（JSONL 树形，格式版本 1） |
-| 测试基线 | `2213 passed`（无 skipped），快速质量集 2049 passed、覆盖率 90%，OpenSpec 25/25（2026-11-08，macOS）；覆盖率与历史趋势以 [`../testing.md`](../testing.md) 与 CI 为准 |
+| 测试基线 | `2246 passed`（无 skipped），快速质量集 2082 passed、覆盖率 90%，OpenSpec 26/26（2026-12-15，macOS）；覆盖率与历史趋势以 [`../testing.md`](../testing.md) 与 CI 为准 |
 
 ## 维护约定
 

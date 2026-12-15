@@ -39,7 +39,7 @@ uv run tenon --tui             # 交互式终端
 | --- | --- | --- |
 | 正确性静态检查 | `uv run ruff check src tests evals scripts` | `E9`/`F821`/`F841` 加导入排序 `I`、现代化语法 `UP037`/`UP035`/`UP041`/`UP012`、常见缺陷 `B004`/`B009`/`B010` 与部分 `SIM` 规则 |
 | 格式化 | `uv run ruff format --check src tests evals scripts` | 唯一方案（不引入 Black），行宽 100 |
-| 类型棘轮 | `uv run python scripts/type_scan.py` | mypy 按 core/ai/tools/session/app 五层统计，与 `docs/type-baseline.json` 比较，回升即失败；债务下降后用 `--update` 固化基线 |
+| 类型棘轮 | `uv run python scripts/type_scan.py` | mypy 按 common/core/ai/tools/session/app 六层统计，与 `docs/type-baseline.json` 比较，回升即失败；债务下降后用 `--update` 固化基线 |
 | 规模门禁 | `uv run python scripts/scale_scan.py` | 生产层单文件 ≤ 300 行、单函数 ≤ 80 行；豁免仅在 `COMPATIBILITY_EXCEPTIONS` 逐项登记 |
 | 分层测试 | `uv run pytest -m "unit or contract" -q` | 快速质量集；CI 覆盖率硬下限 **88%**（2026-11-08 实测 90%） |
 | 发布检查 | `uv run python scripts/release_check.py --dist-dir artifacts/dist --output artifacts/release-check.json` | 构建 wheel/sdist、版本/资源/敏感文件检查、干净环境安装 + fake provider CLI 验证 |

@@ -2,11 +2,11 @@
 
 ## 当前基线
 
-截至 2026-11-08 复核（macOS / Python 3.12，项目更名为 `tenon` 后）：
+截至 2026-12-15 复核（macOS / Python 3.12）：
 
-- `uv run pytest -q`：**2213 passed**（2213 collected，无 skipped），行覆盖率 **93%**（20429 statements，1416 missing）。
-- 本地快速质量集：`uv run pytest -m "unit or contract" -q` → **2049 passed，164 deselected**（38.69s，含覆盖率插桩），覆盖率为 **90%**（20429 statements，1979 missing），硬下限仍为 **88%**（CI `--cov-fail-under=88`）。
-- 分层批次：`(integration or e2e or platform or compatibility) and not contract` → **154 passed，2035 deselected**（15.47s）。跨平台测试和 CI 质量结果以对应 GitHub Actions artifact 为准。
+- `uv run pytest -q`：**2246 passed**（2246 collected，无 skipped），行覆盖率 **93%**（20554 statements，1440 missing）。
+- 本地快速质量集：`uv run pytest -m "unit or contract" -q` → **2082 passed，164 deselected**（38.51s，含覆盖率插桩），覆盖率为 **90%**（20554 statements，2003 missing），硬下限仍为 **88%**（CI `--cov-fail-under=88`）。
+- 分层批次：`(integration or e2e or platform or compatibility) and not contract` → **156 passed，2090 deselected**（15.48s）。跨平台测试和 CI 质量结果以对应 GitHub Actions artifact 为准。
 - 历史基线（仅作趋势参考，不代表当前口径）：v0.5.0 发布 `1695 passed / 3 skipped`（1698 collected）、**84.40%**（2026-10-10，Windows）；v0.4 `1532 passed`、**83.61%**（2026-08-30，macOS）；v0.7 能力收口时为 `1870 passed` / 快速集 `1718 passed`（2026-10-24）。用例数的持续增长来自测试拆分、契约补充、Subagent 全链路、运行期安全、TUI 维护命令与新增模块的覆盖补齐。
 - `test-foundation-stability` 与 `test-structure-coverage` 均已归档；当前测试结构和 `last_activity_at` 跨层契约已落地。
 - **marker 分层修正**：`tests/conftest.py` 现在让显式主分类（模块级 `pytestmark` 或函数装饰器）优先于目录兜底。`tests/app/container/test_assembly.py` 整体标 `contract`（用 fake provider 与 stub backend，不启外部进程），其中真正启动 MCP 子进程的 `test_config_append_mcp_tools` 单独标 `integration`。效果：`app/composition/policy.py` 的覆盖率从快速口径 **20%** 升至 **84%**，三个决策分支（deny / interactive / allow）与文件边界回归从此进入每次 `quality-fast`；矩阵批次相应从 212 降到 161，移出的纯装配用例由快速批次接管。

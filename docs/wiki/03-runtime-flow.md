@@ -217,7 +217,7 @@ uv run ruff check src tests evals scripts                 # 正确性静态检�
 uv run ruff format src tests evals scripts                # 提交前格式化
 uv run python scripts/scale_scan.py                       # 规模门禁
 uv run python scripts/type_scan.py                        # 类型债务棘轮
-openspec validate --specs                                 # 规格校验（25 份）
+openspec validate --specs                                 # 规格校验（26 份）
 uv build                                                  # 构建 wheel / sdist
 ```
 
