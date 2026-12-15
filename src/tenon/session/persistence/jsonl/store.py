@@ -5,7 +5,6 @@ from __future__ import annotations
 import os
 from pathlib import Path
 
-from tenon.session.persistence.codec import _now as _codec_now
 from tenon.session.persistence.index import SessionIndex
 from tenon.session.persistence.jsonl.forking import JsonlForkingMixin
 from tenon.session.persistence.jsonl.indexing import JsonlIndexingMixin
@@ -13,6 +12,7 @@ from tenon.session.persistence.jsonl.reading import JsonlReadingMixin
 from tenon.session.persistence.jsonl.recovery import JsonlRecoveryMixin
 from tenon.session.persistence.jsonl.writing import JsonlWritingMixin
 from tenon.session.persistence.locking import path_lock
+from tenon.session.persistence.timestamps import now_iso
 
 
 class JsonFileStore(
@@ -60,4 +60,4 @@ __all__ = ["JsonFileStore"]
 
 def _now() -> str:
     """Compatibility clock seam used by persistence contract tests."""
-    return _codec_now()
+    return now_iso()

@@ -8,7 +8,6 @@ from pathlib import Path
 from typing import Any
 
 from tenon.core.contracts.messages import Message
-from tenon.session.persistence.codec import _now
 from tenon.session.persistence.memory_metadata import MemoryMetadataMixin
 from tenon.session.persistence.memory_recovery import MemoryRecoveryMixin
 from tenon.session.persistence.models import (
@@ -20,6 +19,7 @@ from tenon.session.persistence.models import (
     UsageStats,
 )
 from tenon.session.persistence.subagent_records import fold_records
+from tenon.session.persistence.timestamps import now_iso
 
 
 class MemoryStore(MemoryRecoveryMixin, MemoryMetadataMixin):
@@ -263,3 +263,8 @@ class MemoryStore(MemoryRecoveryMixin, MemoryMetadataMixin):
         self._messages[new_session_id] = copied
         self._subagent_records[new_session_id] = []
         return ref
+
+
+def _now() -> str:
+    """Compatibility clock seam used by persistence contract tests."""
+    return now_iso()

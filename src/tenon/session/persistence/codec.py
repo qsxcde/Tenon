@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import time
 import unicodedata
 from dataclasses import replace
 from pathlib import Path
@@ -30,14 +29,6 @@ def normalize_title(value: object) -> str:
     )
     text = " ".join(text.split())
     return text if len(text) <= TITLE_MAX else text[:TITLE_MAX] + "…"
-
-
-def _now() -> str:
-    """ISO 本地时间(毫秒精度,保证同秒创建的会话列表排序稳定)。"""
-    return (
-        time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime())
-        + f".{int(time.time() * 1000) % 1000:03d}"
-    )
 
 
 def _derive_title(name: str, first_user_content: str) -> str:

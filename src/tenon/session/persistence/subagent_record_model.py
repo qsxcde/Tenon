@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import time
 from collections.abc import Iterable
 from dataclasses import dataclass, field, replace
 from typing import Any
@@ -10,6 +9,7 @@ from typing import Any
 from tenon.core.contracts.messages import new_id
 
 from .subagent_record_values import bounded_result
+from .timestamps import now_iso
 
 MAX_RECORD_ID_CHARS = 128
 MAX_TASK_LABEL_CHARS = 96
@@ -71,7 +71,7 @@ class SubagentRunRecord:
             raise TypeError("cleanup_uncertain must be a bool")
         object.__setattr__(self, "result", bounded_result(self.result))
         object.__setattr__(self, "id", _single_line(self.id, MAX_RECORD_ID_CHARS) or new_id())
-        object.__setattr__(self, "timestamp", _single_line(self.timestamp, 64) or _now())
+        object.__setattr__(self, "timestamp", _single_line(self.timestamp, 64) or now_iso())
 
     @property
     def is_terminal(self) -> bool:
@@ -147,13 +147,6 @@ def _diagnostics(value: Any) -> tuple[str, ...]:
     if not isinstance(value, (list, tuple)):
         raise TypeError("diagnostics must be a list or tuple")
     return tuple(_text(item, MAX_DIAGNOSTIC_CHARS) for item in value[:MAX_DIAGNOSTICS])
-
-
-def _now() -> str:
-    return (
-        time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime())
-        + f".{int(time.time() * 1000) % 1000:03d}"
-    )
 
 
 __all__ = [
