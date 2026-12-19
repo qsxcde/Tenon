@@ -116,7 +116,7 @@ class SessionRunCoordinator:
             return self._failure(text, run_id, exc, "persistence", CommitStatus.PERSISTENCE_FAILED)
 
         try:
-            await owner._maybe_auto_compact()
+            await owner._compaction.maybe_auto_compact()
         except asyncio.CancelledError as exc:
             self._pending_outcome = RunOutcome(
                 run_id=run_id,
