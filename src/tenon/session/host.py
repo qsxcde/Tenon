@@ -21,11 +21,11 @@ if TYPE_CHECKING:
     from tenon.core.context.budget import ContextBudgetSnapshot
     from tenon.core.context.contracts import ContextTransformer
     from tenon.core.contracts.events import AgentEvent
-    from tenon.core.contracts.hooks import HookDiagnostic
     from tenon.core.contracts.messages import Message
     from tenon.session.compaction import CompactionPolicyConfig
     from tenon.session.compaction.summarizer import Summarizer
     from tenon.session.contracts import SessionCloser
+    from tenon.session.eventing import SessionEventDispatcher
     from tenon.session.events.bus import EventBus
     from tenon.session.run_coordinator import SessionRunCoordinator
     from tenon.session.runtime.controller import SessionRuntime
@@ -52,8 +52,6 @@ class AgentSessionHost:
     _transform_context: ContextTransformer | None
     _closed: bool
     _close_task: asyncio.Task[None] | None
-    _lifecycle_hook_tasks: set[asyncio.Task[Any]]
-    _lifecycle_hook_diagnostics: list[HookDiagnostic]
     _compaction_policy: CompactionPolicyConfig
     _compact_budget: int | None
     _compaction_gate: asyncio.Lock
@@ -62,6 +60,7 @@ class AgentSessionHost:
     _pending_compaction_budget: ContextBudgetSnapshot | None
     _last_input_tokens: int | None
     _persistence: SessionPersistence
+    _event_dispatcher: SessionEventDispatcher
     _runtime: SessionRuntime
     _run_coordinator: SessionRunCoordinator
     _history: list[Message]

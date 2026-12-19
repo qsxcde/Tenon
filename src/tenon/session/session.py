@@ -5,13 +5,14 @@ from __future__ import annotations
 import asyncio
 import uuid
 from collections.abc import Callable
-from dataclasses import is_dataclass, replace
+from dataclasses import replace
 from typing import Any
 
 from tenon.core.context.budget import ContextBudgetSnapshot
 from tenon.core.context.contracts import ContextTransformer
 from tenon.core.context.diagnostics import ContextDiagnostics
 from tenon.core.context.preflight import ContextPreflightResult
+from tenon.core.contracts.events import AgentEvent
 from tenon.core.contracts.hooks import (
     HookDiagnostic,
     LifecycleHook,
@@ -26,32 +27,27 @@ from tenon.core.orchestration.loop import DEFAULT_RECURSION_LIMIT
 from tenon.session.compaction import CompactionPolicyConfig
 from tenon.session.compaction.summarizer import Summarizer
 from tenon.session.compaction_runtime import SessionCompactionMixin
-from tenon.session.constants import (
-    COMPACTION_RESERVE_TOKENS,
-    DEFAULT_CONTEXT_WINDOW,
-    SUMMARY_ID_PREFIX,
-    SUMMARY_PREFIX,
-)
+from tenon.session.constants import DEFAULT_CONTEXT_WINDOW
 from tenon.session.contracts import SessionCloser
-from tenon.session.eventing import SessionEventMixin
+from tenon.session.eventing import SessionEventDispatcher, bind_lifecycle_hooks
 from tenon.session.events.bus import EventBus, Subscriber
 from tenon.session.lifecycle import SessionLifecycleMixin
-from tenon.session.persistence.models import SessionRecoveryReport, SessionStore, UsageStats
-from tenon.session.persistence_control import SessionPersistenceMixin
+from tenon.session.persistence.models import (
+    SessionRecoveryReport,
+    SessionStore,
+    SubagentRunRecord,
+    UsageStats,
+)
 from tenon.session.run_coordinator import SessionRunCoordinator
 from tenon.session.runtime.controller import SessionRuntime
 from tenon.session.runtime.error_policy import friendly_error
 from tenon.session.runtime.state import CommitStatus, RunOutcome, SessionBudgetState
 from tenon.session.session_persistence import SessionPersistence
-from tenon.session.subagent import SessionSubagentMixin
 
 
 class AgentSession(
-    SessionEventMixin,
     SessionLifecycleMixin,
     SessionCompactionMixin,
-    SessionPersistenceMixin,
-    SessionSubagentMixin,
 ):
     """Public facade for one stateful agent conversation."""
 
@@ -78,14 +74,7 @@ class AgentSession(
         lifecycle_hooks: tuple[LifecycleHook, ...] | None = None,
     ) -> None:
         self._lifecycle_hooks = tuple(lifecycle_hooks) if lifecycle_hooks is not None else None
-        if self._lifecycle_hooks is not None:
-            if not is_dataclass(config):
-                # Lazy 配置代理：访问 model 触发惰性物化后再取真实配置。
-                _ = config.model
-                config = getattr(config, "_real", None)
-            if config is None:  # pragma: no cover - defensive lazy-config guard
-                raise TypeError("lifecycle hooks require a materialized AgentLoopConfig")
-            config = replace(config, lifecycle_hooks=self._lifecycle_hooks)
+        config = bind_lifecycle_hooks(config, self._lifecycle_hooks)
         self._config = config
         self._policy = policy
         self._bus = bus
@@ -100,8 +89,6 @@ class AgentSession(
         self._transform_context = transform_context
         self._closed = False
         self._close_task: asyncio.Task[None] | None = None
-        self._lifecycle_hook_tasks: set[asyncio.Task[Any]] = set()
-        self._lifecycle_hook_diagnostics: list[HookDiagnostic] = []
         if compaction_policy is None:
             compaction_policy = CompactionPolicyConfig(compact_budget=compact_budget)
         elif compact_budget is not None:
@@ -119,9 +106,17 @@ class AgentSession(
             defer_persistence=defer_persistence,
             persistence_options=persistence_options,
         )
+        self._event_dispatcher = SessionEventDispatcher(
+            session_id=self._session_id,
+            bus=self._bus,
+            next_sequence=lambda: self._runtime.state.next_sequence(),
+            get_hooks=self._resolve_lifecycle_hooks,
+            observe_subagent_event=self._persistence.observe_subagent_event,
+            record_subagent_diagnostic=self._persistence.record_subagent_diagnostic,
+        )
         self._runtime = SessionRuntime(
             self._emit,
-            self._on_run_event,
+            self._event_dispatcher.on_run_event,
             session_id=self._session_id,
             confirmation_timeout=confirmation_timeout,
         )
@@ -159,6 +154,14 @@ class AgentSession(
     def _current_task(self, task: asyncio.Task[None] | None) -> None:
         self._runtime.current_task = task
 
+    def _resolve_lifecycle_hooks(self) -> tuple[LifecycleHook, ...]:
+        if self._lifecycle_hooks is not None:
+            return self._lifecycle_hooks
+        return tuple(getattr(self._config, "lifecycle_hooks", ()))
+
+    def _emit(self, event: AgentEvent, run_id: str | None) -> None:
+        self._event_dispatcher.emit(event, run_id)
+
     def subscribe(self, fn: Subscriber) -> Callable[[], None]:
         return self._bus.subscribe(fn)
 
@@ -166,7 +169,19 @@ class AgentSession(
     def lifecycle_hook_diagnostics(self) -> list[HookDiagnostic]:
         """Return core and session Hook failures collected in memory."""
         core_diagnostics = getattr(self._runtime, "hook_diagnostics", ())
-        return [*core_diagnostics, *self._lifecycle_hook_diagnostics]
+        return [*core_diagnostics, *self._event_dispatcher.hook_diagnostics]
+
+    @property
+    def subagent_records(self) -> list[SubagentRunRecord]:
+        """Return persisted and currently observed bounded child-run facts."""
+        return self._persistence.subagent_records
+
+    def ensure_persisted(self) -> None:
+        """Persist a deferred session header before an explicit metadata edit."""
+        self._persistence.ensure_persisted()
+
+    def update_persistence_options(self, **options: Any) -> None:
+        self._persistence.update_options(**options)
 
     @property
     def session_id(self) -> str:
@@ -274,10 +289,4 @@ class AgentSession(
         return friendly_error(exc)
 
 
-__all__ = [
-    "AgentSession",
-    "COMPACTION_RESERVE_TOKENS",
-    "DEFAULT_CONTEXT_WINDOW",
-    "SUMMARY_ID_PREFIX",
-    "SUMMARY_PREFIX",
-]
+__all__ = ["AgentSession"]

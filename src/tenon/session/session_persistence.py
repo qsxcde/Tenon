@@ -169,6 +169,20 @@ class SessionPersistence:
         if not self._persisted:
             self._persistence_options.update(options)
 
+    @staticmethod
+    def link_parents(
+        messages: list[Message],
+        *,
+        summary_entry_id: str | None,
+        history: list[Message],
+    ) -> None:
+        """Link new message parent pointers to the summary or last history message."""
+        parent_id = summary_entry_id or (history[-1].id if history else None)
+        for message in messages:
+            if message.parent_id is None:
+                message.parent_id = parent_id
+            parent_id = message.id
+
     def append_compaction(self, entry: CompactionEntry) -> str:
         if self._committer is None:
             return entry.id

@@ -50,7 +50,7 @@ class SessionRunCoordinator:
         finally:
             self._finish(run_id, before_ids, outcome)
             await self._owner._persistence.drain_subagent_records()
-            await self._owner._drain_lifecycle_hooks()
+            await self._owner._event_dispatcher.drain_lifecycle_hooks()
 
     def _start(self, text: str) -> tuple[str, list[Message], set[str]]:
         owner = self._owner
@@ -161,7 +161,11 @@ class SessionRunCoordinator:
             for message in [*history, *new_messages]
             if not message.id.startswith(SUMMARY_ID_PREFIX)
         ]
-        owner._link_persistence_parents(new_messages)
+        owner._persistence.link_parents(
+            new_messages,
+            summary_entry_id=owner._summary_entry_id,
+            history=owner._history,
+        )
         if owner._summary_entry_id:
             for message in kept_history:
                 if message.id not in before_ids and message.role == "user":

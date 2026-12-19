@@ -126,7 +126,7 @@ async def test_session_cancellation_cleans_pending_async_hook_tasks() -> None:
         await running
 
     assert cancelled.is_set()
-    assert not session._lifecycle_hook_tasks
+    assert not session._event_dispatcher.has_pending_hook_tasks
     assert session.lifecycle_hook_diagnostics == []
     assert session.last_outcome is not None
     assert session.last_outcome.phase is RunPhase.CANCELLED
