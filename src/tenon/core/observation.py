@@ -1,4 +1,4 @@
-"""Lifecycle observation support for the provider-neutral core Agent."""
+"""Lifecycle observation collaborator for the provider-neutral core Agent."""
 
 from __future__ import annotations
 
@@ -18,18 +18,29 @@ from tenon.core.contracts.hooks import (
     core_event_scope_phase,
     make_hook_diagnostic,
 )
-from tenon.core.host import AgentHost
 
 
-class LifecycleHookObservationMixin(AgentHost):
+class AgentHookObserver:
     """Dispatch core lifecycle Hooks without coupling them to Agent control."""
 
+    def __init__(
+        self,
+        *,
+        lifecycle_hooks: tuple[LifecycleHook, ...],
+        listener_errors: list[tuple[AgentEvent, Exception]],
+        listener_tasks: set[asyncio.Future[Any]],
+    ) -> None:
+        self._lifecycle_hooks = lifecycle_hooks
+        self._listener_errors = listener_errors
+        self._listener_tasks = listener_tasks
+        self._hook_diagnostics: list[HookDiagnostic] = []
+
     @property
-    def hook_diagnostics(self) -> list[HookDiagnostic]:
+    def diagnostics(self) -> list[HookDiagnostic]:
         """Return structured Hook failures collected during this Agent's runs."""
         return list(self._hook_diagnostics)
 
-    def _notify_lifecycle_hooks(self, event: AgentEvent) -> None:
+    def notify(self, event: AgentEvent) -> None:
         try:
             lifecycle = classify_core_event(event)
         except Exception as exc:  # noqa: BLE001 - observer snapshot is isolated
@@ -105,4 +116,4 @@ class LifecycleHookObservationMixin(AgentHost):
         self._listener_errors.append((event, exception))
 
 
-__all__ = ["LifecycleHookObservationMixin"]
+__all__ = ["AgentHookObserver"]

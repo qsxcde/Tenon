@@ -39,14 +39,9 @@ AGGREGATE_CLASSES: frozenset[tuple[str, str]] = frozenset(
 #: 待消除的 Host 桩文件白名单（只准减少）。
 ALLOWED_HOST_FILES: frozenset[str] = frozenset(
     {
-        "ai/transport/host.py",
-        "app/composition/tui/host.py",
-        "app/tasks/host.py",
         "app/tui/commands/host.py",
-        "app/tui/presentation/blocks/host.py",
         "app/tui/state/host.py",
         "app/tui/state/transcript_host.py",
-        "core/host.py",
         "session/manager/host.py",
         "session/persistence/jsonl/host.py",
         "session/persistence/memory_host.py",
@@ -57,9 +52,6 @@ ALLOWED_HOST_FILES: frozenset[str] = frozenset(
 #: 待消除的水平切分基类白名单（只准减少）。
 ALLOWED_HORIZONTAL_BASES: frozenset[tuple[str, str]] = frozenset(
     {
-        ("ai/transport/streaming.py", "OpenAICompatStreamingMixin"),
-        ("app/composition/tui/config.py", "TuiConfigMixin"),
-        ("app/tasks/lifecycle.py", "TaskLifecycleMixin"),
         ("app/tui/commands/admin.py", "TuiAdminCommandCoordinator"),
         ("app/tui/commands/coordinator.py", "TuiCommandCoordinator"),
         ("app/tui/commands/dispatch.py", "TuiCommandDispatcher"),
@@ -68,7 +60,6 @@ ALLOWED_HORIZONTAL_BASES: frozenset[tuple[str, str]] = frozenset(
         ("app/tui/commands/status.py", "TuiStatusCommandCoordinator"),
         ("app/tui/commands/suggestions.py", "TuiSuggestionRenderMixin"),
         ("app/tui/lifecycle/shutdown.py", "TuiShutdownMixin"),
-        ("app/tui/presentation/blocks/tool_lifecycle.py", "ToolLifecycleMixin"),
         ("app/tui/session/action_runner.py", "SessionActionRunnerMixin"),
         ("app/tui/session/actions.py", "SessionActionsMixin"),
         ("app/tui/session/commands.py", "SessionCommandsMixin"),
@@ -81,7 +72,6 @@ ALLOWED_HORIZONTAL_BASES: frozenset[tuple[str, str]] = frozenset(
         ("app/tui/state/model_tools.py", "ToolEventMixin"),
         ("app/tui/state/transcript_layout.py", "TranscriptLayoutMixin"),
         ("app/tui/state/transcript_progressive.py", "ProgressiveTranscriptMixin"),
-        ("core/observation.py", "LifecycleHookObservationMixin"),
         ("session/manager/archive.py", "SessionManagerArchiveOperations"),
         ("session/manager/operations.py", "SessionManagerOperations"),
         ("session/manager/registry.py", "SessionManagerRegistry"),

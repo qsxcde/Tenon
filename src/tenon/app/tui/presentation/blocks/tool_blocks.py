@@ -2,78 +2,23 @@
 
 from __future__ import annotations
 
-import difflib
-import re
 from typing import Any
 
+from tenon.core.contracts.messages import ToolOutputMetadata
+
 from ..output import OutputBuffer, OutputMetadata
-from ..primitives import (
-    Component,
-    RichLine,
-    _cell_width,
-    _seg,
-    _truncate,
-    _wrap_rich,
+from ..primitives import Component, RichLine, _seg, _wrap_rich
+from ..theme import ACCENT, DIM, ERROR, SUCCESS, TOOL_OUTPUT, WARNING
+from .tool_lifecycle import ToolLifecycleState
+from .tool_rendering import (
+    render_intent_diff,
+    structured_output_suffix,
+    summarize_result,
+    tool_path,
 )
-from ..theme import (
-    ACCENT,
-    DIFF_ADD,
-    DIFF_CONTEXT,
-    DIFF_REMOVE,
-    DIM,
-    ERROR,
-    SUCCESS,
-    TEXT,
-    TOOL_OUTPUT,
-    WARNING,
-)
-from .tool_lifecycle import ToolLifecycleMixin
-
-_MAX_ARG_SUMMARY = 60
-_SUMMARY_SCAN_CHARS = _MAX_ARG_SUMMARY * 4
 
 
-def _tool_path(args: dict[str, Any]) -> str:
-    return str(args.get("file_path") or args.get("path") or "")
-
-
-def _summarize_result(name: str, result: str) -> str | None:
-    first = _first_nonempty_line(result)
-    if not first:
-        return None
-    if name == "bash":
-        match = re.search(r"退出码:\s*(\d+).*?耗时\s*([\d.]+)s", result)
-        if match:
-            return f"exit {match.group(1)} · {match.group(2)}s"
-    elif name == "write":
-        match = re.search(r"已写入 .*?\((\d+)\s*字节\)", result)
-        if match:
-            return f"{match.group(1)} B"
-    elif name == "edit":
-        match = re.search(r"已替换\s*(\d+)\s*处", result)
-        if match:
-            return f"{match.group(1)} 处"
-    return _truncate(first, _MAX_ARG_SUMMARY)
-
-
-def _first_nonempty_line(result: str) -> str:
-    """Find a bounded summary line without materializing all output lines."""
-    start = 0
-    while start < len(result):
-        newline = result.find("\n", start)
-        carriage = result.find("\r", start)
-        ends = [position for position in (newline, carriage) if position >= 0]
-        end = min(ends) if ends else len(result)
-        candidate = result[start : min(end, start + _SUMMARY_SCAN_CHARS)].strip()
-        if candidate:
-            return candidate
-        if end >= len(result):
-            break
-        start = end + 1
-    return ""
-
-
-class ToolCallBlock(ToolLifecycleMixin, Component):
+class ToolCallBlock(Component):
     """Codex 风格工具摘要与可展开的执行结果/意图差异。"""
 
     def __init__(self, name: str, args: dict[str, Any], call_id: str | None = None) -> None:
@@ -81,30 +26,132 @@ class ToolCallBlock(ToolLifecycleMixin, Component):
         self.name = name
         self.args = args
         self.call_id = call_id
-        self.status = "pending"
-        self.execution_status = "running"
-        self.result = ""
         self.expanded = False
         #: 所属的连续调用分组;仅用于成员判定,分组折叠由 group_collapsed 驱动。
         self.group: Component | None = None
         self.group_collapsed = False
-        self.awaiting = False
-        self.rejected = False
-        self.output_buffer: OutputBuffer | None = None
-        self.cleanup_status = "not_required"
-        self.elapsed_ms: int | None = None
-        self.queue_position: int | None = None
-        self.error_code: str | None = None
-        self.progress_text = ""
-        self._result_applied = False
-        self._lifecycle_seen = False
+        self._lifecycle = ToolLifecycleState(self.touch)
+
+    @property
+    def status(self) -> str:
+        return self._lifecycle.status
+
+    @property
+    def execution_status(self) -> str:
+        return self._lifecycle.execution_status
+
+    @property
+    def result(self) -> str:
+        return self._lifecycle.result
+
+    @result.setter
+    def result(self, value: str) -> None:
+        self._lifecycle.result = value
+
+    @property
+    def awaiting(self) -> bool:
+        return self._lifecycle.awaiting
+
+    @property
+    def rejected(self) -> bool:
+        return self._lifecycle.rejected
+
+    @property
+    def output_buffer(self) -> OutputBuffer | None:
+        return self._lifecycle.output_buffer
+
+    @property
+    def cleanup_status(self) -> str:
+        return self._lifecycle.cleanup_status
+
+    @property
+    def elapsed_ms(self) -> int | None:
+        return self._lifecycle.elapsed_ms
+
+    @property
+    def queue_position(self) -> int | None:
+        return self._lifecycle.queue_position
+
+    @property
+    def error_code(self) -> str | None:
+        return self._lifecycle.error_code
+
+    @property
+    def progress_text(self) -> str:
+        return self._lifecycle.progress_text
+
+    def set_execution_status(
+        self,
+        status: str,
+        *,
+        cleanup_status: str | None = None,
+        cleanup_uncertain: bool = False,
+        elapsed_ms: int | None = None,
+        queue_position: int | None = None,
+        error_code: str | None = None,
+        progress_text: str | None = None,
+    ) -> None:
+        self._lifecycle.set_execution_status(
+            status,
+            cleanup_status=cleanup_status,
+            cleanup_uncertain=cleanup_uncertain,
+            elapsed_ms=elapsed_ms,
+            queue_position=queue_position,
+            error_code=error_code,
+            progress_text=progress_text,
+        )
+
+    def set_queued(self, *, queue_position: int | None = None) -> None:
+        self._lifecycle.set_queued(queue_position=queue_position)
+
+    def set_awaiting(self, *, elapsed_ms: int | None = None, error_code: str | None = None) -> None:
+        self._lifecycle.set_awaiting(elapsed_ms=elapsed_ms, error_code=error_code)
+
+    def set_cancelled(
+        self,
+        *,
+        cleanup_status: str | None = None,
+        cleanup_uncertain: bool = False,
+        elapsed_ms: int | None = None,
+    ) -> None:
+        self._lifecycle.set_cancelled(
+            cleanup_status=cleanup_status,
+            cleanup_uncertain=cleanup_uncertain,
+            elapsed_ms=elapsed_ms,
+        )
+
+    def set_rejected(self, result: str = "") -> None:
+        self._lifecycle.set_rejected(result)
+
+    def set_result(
+        self,
+        result: str,
+        error: bool = False,
+        execution_status: str | None = None,
+        output_metadata: ToolOutputMetadata | OutputMetadata | dict[str, Any] | None = None,
+        *,
+        cleanup_status: str | None = None,
+        cleanup_uncertain: bool = False,
+        elapsed_ms: int | None = None,
+        error_code: str | None = None,
+    ) -> None:
+        self._lifecycle.set_result(
+            result,
+            error=error,
+            execution_status=execution_status,
+            output_metadata=output_metadata,
+            cleanup_status=cleanup_status,
+            cleanup_uncertain=cleanup_uncertain,
+            elapsed_ms=elapsed_ms,
+            error_code=error_code,
+        )
 
     def toggle_expand(self) -> None:
         self.expanded = not self.expanded
         self.touch()
 
     def _summary(self) -> str:
-        path = _tool_path(self.args)
+        path = tool_path(self.args)
         pending = {
             "read": f"Reading {path}",
             "edit": f"Editing {path}",
@@ -128,40 +175,34 @@ class ToolCallBlock(ToolLifecycleMixin, Component):
                 "cleanup_uncertain": "Cleanup uncertain",
                 "rejected": "Rejected",
             }
-            summary = f"{labels.get(self.execution_status, 'Failed')} {self.name}"
-            return summary + self._diagnostic_suffix()
+            return f"{labels.get(self.execution_status, 'Failed')} {self.name}" + (
+                self._diagnostic_suffix()
+            )
         if self.name == "bash":
             output = self.output_buffer.metadata if self.output_buffer is not None else None
             result = (
                 None
                 if output is not None and output.source != "legacy" and output.exit_code is not None
-                else _summarize_result(self.name, self.result)
+                else summarize_result(self.name, self.result)
             )
-            if output is not None:
-                if output.exit_code is not None:
-                    duration = (
-                        f" · {output.duration_ms / 1000:.1f}s"
-                        if output.duration_ms is not None
-                        else ""
-                    )
-                    result = f"exit {output.exit_code}{duration}"
+            if output is not None and output.exit_code is not None:
+                duration = (
+                    f" · {output.duration_ms / 1000:.1f}s" if output.duration_ms is not None else ""
+                )
+                result = f"exit {output.exit_code}{duration}"
             suffix = ""
             if self.output_buffer is not None and (
                 self.output_buffer.truncated or self.output_buffer.metadata.total_bytes > 4000
             ):
                 suffix = f" · {self.output_buffer.diagnostic}"
-            summary = f"Ran command ({result or 'completed'}{suffix})"
-            return summary + self._diagnostic_suffix()
+            return f"Ran command ({result or 'completed'}{suffix})" + self._diagnostic_suffix()
         summary = completed.get(self.name, f"Ran {self.name}")
-        if (
-            self.output_buffer is not None
-            and self.output_buffer.truncated
-            or self.output_buffer is not None
-            and self.execution_status == "unknown"
+        if self.output_buffer is not None and (
+            self.output_buffer.truncated or self.execution_status == "unknown"
         ):
             summary += f" · {self.output_buffer.diagnostic}"
         elif self.output_buffer is not None:
-            summary += _structured_output_suffix(self.output_buffer.metadata, path)
+            summary += structured_output_suffix(self.output_buffer.metadata, path)
         return summary + self._diagnostic_suffix()
 
     def _diagnostic_suffix(self) -> str:
@@ -189,36 +230,6 @@ class ToolCallBlock(ToolLifecycleMixin, Component):
     def _write_summary(self, path: str) -> str:
         additions = len(str(self.args.get("content", "")).splitlines())
         return f"Wrote {path} (+{additions})"
-
-    def _intent_diff(self, width: int) -> list[RichLine]:
-        if self.name == "edit":
-            before = str(self.args.get("old_string", "")).splitlines()
-            after = str(self.args.get("new_string", "")).splitlines()
-        elif self.name == "write":
-            before = []
-            after = str(self.args.get("content", "")).splitlines()
-        else:
-            return []
-        lines: list[RichLine] = [[_seg("intent diff", fg=DIM)]]
-        emitted = 0
-        matcher = difflib.SequenceMatcher(a=before, b=after)
-        for tag, i1, i2, j1, j2 in matcher.get_opcodes():
-            entries: list[tuple[str, str, str]] = []
-            if tag == "equal":
-                entries.extend((" ", value, DIFF_CONTEXT) for value in before[i1:i2])
-            else:
-                entries.extend(("-", value, DIFF_REMOVE) for value in before[i1:i2])
-                entries.extend(("+", value, DIFF_ADD) for value in after[j1:j2])
-            for marker, value, bg in entries:
-                if emitted >= 80:
-                    lines.append([_seg("… 差异内容已截断", fg=DIM)])
-                    return lines
-                text = f"{marker} {_truncate(value, max(1, width - 2))}"
-                rendered = _seg(text, fg=TEXT, bg=bg)
-                padding = " " * max(0, width - _cell_width(text))
-                lines.append([rendered, _seg(padding, bg=bg)] if padding else [rendered])
-                emitted += 1
-        return lines
 
     def render(self, width: int) -> list[RichLine]:
         if self.group_collapsed:
@@ -250,7 +261,7 @@ class ToolCallBlock(ToolLifecycleMixin, Component):
         ]
         if self.expanded:
             if self.name in {"edit", "write"} and self.status == "done":
-                lines.extend(self._intent_diff(width))
+                lines.extend(render_intent_diff(self.name, self.args, width))
             if self.result:
                 if self.output_buffer is not None:
                     if (
@@ -266,24 +277,3 @@ class ToolCallBlock(ToolLifecycleMixin, Component):
                 else:
                     lines.extend(_wrap_rich(self.result, width, fg=TOOL_OUTPUT))
         return lines
-
-
-def _structured_output_suffix(metadata: OutputMetadata, argument_path: str) -> str:
-    """Show structured facts without parsing or copying result text."""
-    if metadata.source == "legacy" or metadata.completeness is None:
-        return ""
-    facts: list[str] = []
-    if metadata.path and metadata.path != argument_path:
-        facts.append(metadata.path)
-    if metadata.range_start is not None or metadata.range_end is not None:
-        start = metadata.range_start if metadata.range_start is not None else "?"
-        end = metadata.range_end if metadata.range_end is not None else "?"
-        facts.append(f"lines {start}-{end}")
-    if metadata.total_bytes is not None:
-        shown = metadata.shown_bytes if metadata.shown_bytes is not None else "?"
-        facts.append(f"{shown}/{metadata.total_bytes} B")
-    if metadata.change_summary:
-        facts.append(metadata.change_summary)
-    if metadata.continuation:
-        facts.append("可继续")
-    return f" · {' · '.join(facts)}" if facts else ""

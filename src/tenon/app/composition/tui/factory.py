@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from pathlib import Path
 from typing import Any
 
 from tenon.core.context.preflight import ContextPreflightConfig
@@ -11,84 +10,15 @@ from tenon.tools.shared import ToolResourceLimits
 from ..prompts import _workspace, agents_sources, skills_view
 from ..runtime.extensions import RuntimeExtensions
 from ..runtime.factory import close_runtime_for_config
-from .config import TuiConfigMixin
+from .candidates import (
+    configured_providers,
+    resolve_candidates,
+    resolve_footer_info,
+)
+from .config import TuiConfigController
 
 
-def _configured_providers() -> set[str]:
-    """返回已配置非空 key 的 provider 集。"""
-    from tenon.app import config as app_config
-
-    return app_config.configured_providers(app_config.CONFIG_ENV_FILE)
-
-
-def _model_candidates(registry: Any, provider: str) -> list[str]:
-    """模型候选:为有窗口档位的模型追加 ``model:<window>`` 变体。
-
-    档位来自模型上限,因此 1M 变体只会出现在支持 1M 的模型后面;选择变体后
-    由 ``/model`` 选择串解析在切换时写入生效窗口。
-    """
-    from ..model.window import window_presets_for
-
-    options: list[str] = []
-    available = registry.available(provider)
-    for model_id in available:
-        options.append(model_id)
-        options.extend(
-            f"{model_id}:{label}" for label, _ in window_presets_for(available[model_id])
-        )
-    return options
-
-
-def _resolve_candidates(cfg: Any = None, registry: Any = None) -> dict[str, Any]:
-    """解析 provider、model、effort 选择器候选。"""
-    from tenon.ai.catalog.registry import ModelRegistry
-    from tenon.ai.catalog.store import ModelStore
-    from tenon.ai.providers import PROVIDERS
-    from tenon.app import config as app_config
-
-    reg = registry or ModelRegistry(ModelStore(app_config.CONFIG_MODELS_FILE))
-    providers = sorted(PROVIDERS)
-    models = {
-        provider: sorted(_model_candidates(reg, provider))
-        for provider in providers
-        if reg.available(provider)
-    }
-    return {
-        "provider": providers,
-        "login": providers,
-        "model": models,
-        "effort": ["low", "medium", "high"],
-    }
-
-
-def _resolve_footer_info(
-    cfg: Any,
-    provider: str | None,
-    model: str | None,
-    reasoning_effort: str | None,
-    registry: Any = None,
-) -> Any:
-    """解析底部状态栏所需的 model、effort、provider 和 cwd。"""
-    from tenon.app.composition.model.factory import (
-        _resolve_model_effort,
-        resolve_model_capabilities,
-    )
-    from tenon.app.config import Settings
-    from tenon.app.tui.presentation.status import FooterInfo
-
-    model_id, effort = _resolve_model_effort(cfg, provider, model, reasoning_effort)
-    resolved_provider = provider or getattr(cfg, "llm_provider", None) or Settings().llm_provider
-    cwd = getattr(cfg, "cwd", None) if cfg is not None else None
-    return FooterInfo(
-        model=model_id,
-        effort=effort,
-        provider=resolved_provider,
-        cwd=str(Path(cwd or Path.cwd()).expanduser().resolve()),
-        capabilities=resolve_model_capabilities(registry, cfg, provider, model),
-    )
-
-
-class TuiAssembler(TuiConfigMixin):
+class TuiAssembler:
     """持有 TUI 装配状态，并提供视图所需的组合根回调。"""
 
     def __init__(
@@ -127,7 +57,68 @@ class TuiAssembler(TuiConfigMixin):
         self.mcp_diagnostics: list[str] = []
         self.package_manager = PackageManager(CONFIG_DIR, _workspace(cfg))
         self.continue_recent = continue_recent
-        self.manager: Any = None
+        self._config_controller = TuiConfigController(
+            cfg=self.cfg,
+            registry=self.registry,
+            store=self.store,
+            reasoning_effort=self.reasoning_effort,
+            provider=self.provider,
+            model=self.model,
+            uncertain_budget_policy=self.uncertain_budget_policy,
+            context_preflight=self.context_preflight,
+            extensions=self.extensions,
+            resource_limits=self.resource_limits,
+            mcp_diagnostics=self.mcp_diagnostics,
+            refresh_skills=self.refresh_skills,
+        )
+
+    @property
+    def manager(self) -> Any:
+        return self._config_controller.manager
+
+    @manager.setter
+    def manager(self, value: Any) -> None:
+        self._config_controller.manager = value
+
+    def rebuild_config(
+        self,
+        new_provider: str | None = None,
+        new_model: str | None = None,
+        new_effort: str | None = None,
+    ) -> tuple[str, str]:
+        return self._config_controller.rebuild_config(new_provider, new_model, new_effort)
+
+    async def rebuild_config_async(
+        self,
+        new_provider: str | None = None,
+        new_model: str | None = None,
+        new_effort: str | None = None,
+    ) -> tuple[str, str]:
+        return await self._config_controller.rebuild_config_async(
+            new_provider, new_model, new_effort
+        )
+
+    def save_key(self, provider: str, key: str) -> tuple[str, str]:
+        from tenon.app import config as app_config
+
+        app_config.write_env_key(provider, key, app_config.CONFIG_ENV_FILE)
+        return self.rebuild_config(new_provider=provider)
+
+    async def reload_runtime_async(self) -> tuple[str, str]:
+        return await self.rebuild_config_async(None, None, None)
+
+    async def set_context_window(self, tokens: int) -> tuple[int, str]:
+        provider, model_id = self._config_controller.active_selection()
+        if not provider:
+            raise ValueError("无法确定当前 provider,请先用 /provider 选择")
+        self._config_controller._write_context_window(provider, model_id, tokens)
+        await self.rebuild_config_async(provider, model_id, self.reasoning_effort)
+        from ..model.budget import resolve_context_budget_metadata
+
+        budget = resolve_context_budget_metadata(
+            self._config_controller.registry, self.cfg, provider, model_id
+        )
+        return budget.context_window, budget.window_source
 
     def refresh_skills(self) -> tuple[list[Any], list[str]]:
         """重读 Skill Registry，供 TUI 生命周期刷新。"""
@@ -182,19 +173,19 @@ class TuiAssembler(TuiConfigMixin):
 
         from .admin import TuiAdminService
 
-        manager = self._build_manager()
+        manager = self._config_controller.build_manager()
         if self.continue_recent:
             manager.continue_recent()
         else:
             manager.create()
         self.backend = self.backend or TextualBackend()
-        footer = _resolve_footer_info(
+        footer = resolve_footer_info(
             self.cfg, self.provider, self.model, self.reasoning_effort, self.registry
         )
         admin = TuiAdminService(
             checkpoints_root=app_config.checkpoints_dir,
             reload_runtime=self.reload_runtime_async,
-            subagent_runner=self._ensure_subagent_runner,
+            subagent_runner=self._config_controller.ensure_subagent_runner,
             set_context_window=self.set_context_window,
             max_concurrency=lambda: getattr(self.cfg, "subagent_max_concurrency", 1),
         )
@@ -204,14 +195,14 @@ class TuiAssembler(TuiConfigMixin):
             footer=footer,
             rebuild_ports=self.rebuild_config,
             rebuild_ports_async=self.rebuild_config_async,
-            candidates=_resolve_candidates(self.cfg, self.registry),
+            candidates=resolve_candidates(self.cfg, self.registry),
             agents_sources=agents_sources(self.cfg),
             skills=self.refresh_skills(),
             refresh_skills=self.refresh_skills,
             package_action=self.package_action,
             mcp_diagnostics=self.mcp_diagnostics,
             save_key=self.save_key,
-            configured_providers=_configured_providers(),
+            configured_providers=configured_providers(),
             close_runtime=lambda: close_runtime_for_config(manager._config),
             resolve_model_capabilities=self.resolve_model_capabilities,
             admin=admin,

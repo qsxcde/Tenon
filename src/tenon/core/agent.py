@@ -11,10 +11,10 @@ from typing import Any
 from tenon.core.context.model import AgentContext
 from tenon.core.contracts.errors import AgentRuntimeError
 from tenon.core.contracts.events import AgentEvent
-from tenon.core.contracts.hooks import LifecycleHook
+from tenon.core.contracts.hooks import HookDiagnostic, LifecycleHook
 from tenon.core.contracts.messages import Message
 from tenon.core.execution.runtime import ToolExecutionRuntime
-from tenon.core.observation import LifecycleHookObservationMixin
+from tenon.core.observation import AgentHookObserver
 from tenon.core.orchestration.config import AgentLoopConfig
 from tenon.core.orchestration.loop import (
     DEFAULT_RECURSION_LIMIT,
@@ -25,7 +25,7 @@ from tenon.core.orchestration.loop import (
 EventListener = Callable[[AgentEvent], Any]
 
 
-class Agent(LifecycleHookObservationMixin):
+class Agent:
     """Own mutable runtime context without persistence or application policy.
 
     The loop works on a copy of the context.  A completed run is committed to
@@ -53,8 +53,12 @@ class Agent(LifecycleHookObservationMixin):
         self._listeners: list[EventListener] = []
         self._lifecycle_hooks: tuple[LifecycleHook, ...] = tuple(config.lifecycle_hooks)
         self._listener_errors: list[tuple[AgentEvent, Exception]] = []
-        self._hook_diagnostics = []
         self._listener_tasks: set[asyncio.Future[Any]] = set()
+        self._hook_observer = AgentHookObserver(
+            lifecycle_hooks=self._lifecycle_hooks,
+            listener_errors=self._listener_errors,
+            listener_tasks=self._listener_tasks,
+        )
         self._task: asyncio.Task[list[Message]] | None = None
         self._follow_ups: list[tuple[str, asyncio.Future[list[Message]]]] = []
 
@@ -88,6 +92,11 @@ class Agent(LifecycleHookObservationMixin):
         return unsubscribe
 
     @property
+    def hook_diagnostics(self) -> list[HookDiagnostic]:
+        """Return structured Hook failures collected during this Agent's runs."""
+        return self._hook_observer.diagnostics
+
+    @property
     def listener_errors(self) -> list[tuple[AgentEvent, Exception]]:
         """Return listener failures without making them runtime failures."""
         return list(self._listener_errors)
@@ -111,7 +120,7 @@ class Agent(LifecycleHookObservationMixin):
                 task = asyncio.create_task(self._consume_listener(result, event))
                 self._listener_tasks.add(task)
                 task.add_done_callback(self._listener_tasks.discard)
-        self._notify_lifecycle_hooks(event)
+        self._hook_observer.notify(event)
 
     async def _consume_listener(self, result: Any, event: AgentEvent) -> None:
         try:

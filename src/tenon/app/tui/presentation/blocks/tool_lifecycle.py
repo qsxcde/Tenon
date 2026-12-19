@@ -1,20 +1,36 @@
-"""工具块的生命周期状态与结果投影。"""
+"""工具块生命周期状态机（显式组合，不依赖 Mixin/Host 继承）。"""
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from typing import Any
 
 from tenon.core.contracts.messages import CleanupStatus, ToolOutputMetadata
 from tenon.core.contracts.tool_status import ToolLifecycleStatus
 
 from ..output import OutputBuffer, OutputMetadata
-from .host import ToolBlockHost
 
-__all__ = ["ToolLifecycleMixin"]
+__all__ = ["ToolLifecycleState"]
 
 
-class ToolLifecycleMixin(ToolBlockHost):
-    """为工具展示块提供单向、幂等的生命周期状态迁移。"""
+class ToolLifecycleState:
+    """持有并维护单个工具调用块的单向、幂等生命周期状态。"""
+
+    def __init__(self, on_change: Callable[[], None]) -> None:
+        self._on_change = on_change
+        self.status = "pending"
+        self.execution_status = "running"
+        self.result = ""
+        self.awaiting = False
+        self.rejected = False
+        self.output_buffer: OutputBuffer | None = None
+        self.cleanup_status = "not_required"
+        self.elapsed_ms: int | None = None
+        self.queue_position: int | None = None
+        self.error_code: str | None = None
+        self.progress_text = ""
+        self._result_applied = False
+        self._lifecycle_seen = False
 
     def _set_cleanup_status(self, value: Any, uncertain: bool = False) -> None:
         if uncertain and value in (None, CleanupStatus.NOT_REQUIRED, CleanupStatus.CONFIRMED):
@@ -43,7 +59,7 @@ class ToolLifecycleMixin(ToolBlockHost):
             normalized = str(status or ToolLifecycleStatus.RUNNING)
         current = self.execution_status
         can_change = current not in ToolLifecycleStatus.TERMINAL and not (
-            normalized == ToolLifecycleStatus.QUEUED and getattr(self, "_lifecycle_seen", False)
+            normalized == ToolLifecycleStatus.QUEUED and self._lifecycle_seen
         )
         if can_change:
             self.execution_status = normalized
@@ -58,7 +74,7 @@ class ToolLifecycleMixin(ToolBlockHost):
             self.error_code = str(error_code)
         if progress_text and current not in ToolLifecycleStatus.TERMINAL:
             self.progress_text = str(progress_text)
-        self.touch()
+        self._on_change()
 
     def _sync_presentation_state(self) -> None:
         if self.execution_status == ToolLifecycleStatus.AWAITING_CONFIRMATION:
@@ -74,17 +90,9 @@ class ToolLifecycleMixin(ToolBlockHost):
             self.awaiting = False
 
     def set_queued(self, *, queue_position: int | None = None) -> None:
-        self.set_execution_status(
-            ToolLifecycleStatus.QUEUED,
-            queue_position=queue_position,
-        )
+        self.set_execution_status(ToolLifecycleStatus.QUEUED, queue_position=queue_position)
 
-    def set_awaiting(
-        self,
-        *,
-        elapsed_ms: int | None = None,
-        error_code: str | None = None,
-    ) -> None:
+    def set_awaiting(self, *, elapsed_ms: int | None = None, error_code: str | None = None) -> None:
         self.set_execution_status(
             ToolLifecycleStatus.AWAITING_CONFIRMATION,
             elapsed_ms=elapsed_ms,
@@ -120,7 +128,7 @@ class ToolLifecycleMixin(ToolBlockHost):
             self.result = result
             self._result_applied = True
         self.awaiting = False
-        self.touch()
+        self._on_change()
 
     def set_result(
         self,
@@ -180,4 +188,4 @@ class ToolLifecycleMixin(ToolBlockHost):
         if self.execution_status not in ToolLifecycleStatus.TERMINAL:
             self.status = "error" if error else "done"
         self.awaiting = False
-        self.touch()
+        self._on_change()
