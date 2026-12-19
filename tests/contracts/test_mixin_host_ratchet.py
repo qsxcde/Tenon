@@ -1,9 +1,8 @@
-"""Mixin + Host 桩类存量棘轮契约：禁止新增，只准随重构减少。
+"""Mixin + Host 桩类零容忍契约：全仓已清零，禁止重新引入。
 
-参见 ``mixin-host-remediation-plan.md``。扫描 ``src/tenon/`` 的 AST：
-- 登记现有 ``host.py`` / ``*_host.py`` 桩文件；
-- 登记现有 ``*Mixin`` 类以及任何传递继承 ``*Host`` 桩类的水平切分基类（不含聚合类自身）；
-- 新增条目或移除后未同步收敛白名单都会失败，确保债务严格单调下降。
+扫描 ``src/tenon/`` 的 AST：
+- 禁止任何 ``host.py`` / ``*_host.py`` 桩文件；
+- 禁止任何 ``*Mixin`` 类以及传递继承 ``*Host`` 桩类的水平切分基类。
 """
 
 from __future__ import annotations
@@ -17,51 +16,11 @@ pytestmark = pytest.mark.contract
 
 SRC_ROOT = Path(__file__).resolve().parents[2] / "src" / "tenon"
 
-#: 现有宿主聚合类（继承上述水平切分基类，但不属于待删除的 Mixin/Host 基类）。
-AGGREGATE_CLASSES: frozenset[tuple[str, str]] = frozenset(
-    {
-        ("ai/transport/openai_compat.py", "OpenAICompatClient"),
-        ("app/composition/tui/factory.py", "TuiAssembler"),
-        ("app/tasks/supervisor.py", "TaskSupervisor"),
-        ("app/tui/application.py", "TuiApp"),
-        ("app/tui/presentation/blocks/tool_blocks.py", "ToolCallBlock"),
-        ("app/tui/state/model.py", "TuiModel"),
-        ("app/tui/state/transcript.py", "Transcript"),
-        ("core/agent.py", "Agent"),
-        ("session/manager/manager.py", "SessionManager"),
-        ("session/persistence/jsonl/store.py", "JsonFileStore"),
-        ("session/persistence/memory_store.py", "MemoryStore"),
-        ("session/runtime/controller.py", "SessionRuntime"),
-        ("session/session.py", "AgentSession"),
-    }
-)
+#: Host 桩文件白名单已永久清零，禁止新增。
+ALLOWED_HOST_FILES: frozenset[str] = frozenset()
 
-#: 待消除的 Host 桩文件白名单（只准减少）。
-ALLOWED_HOST_FILES: frozenset[str] = frozenset(
-    {
-        "app/tui/commands/host.py",
-    }
-)
-
-#: 待消除的水平切分基类白名单（只准减少）。
-ALLOWED_HORIZONTAL_BASES: frozenset[tuple[str, str]] = frozenset(
-    {
-        ("app/tui/commands/admin.py", "TuiAdminCommandCoordinator"),
-        ("app/tui/commands/coordinator.py", "TuiCommandCoordinator"),
-        ("app/tui/commands/dispatch.py", "TuiCommandDispatcher"),
-        ("app/tui/commands/interaction.py", "TuiInteractionCoordinator"),
-        ("app/tui/commands/skills.py", "TuiSkillCommandCoordinator"),
-        ("app/tui/commands/status.py", "TuiStatusCommandCoordinator"),
-        ("app/tui/commands/suggestions.py", "TuiSuggestionRenderMixin"),
-        ("app/tui/lifecycle/shutdown.py", "TuiShutdownMixin"),
-        ("app/tui/session/action_runner.py", "SessionActionRunnerMixin"),
-        ("app/tui/session/actions.py", "SessionActionsMixin"),
-        ("app/tui/session/commands.py", "SessionCommandsMixin"),
-        ("app/tui/session/conversation.py", "TuiConversationCoordinator"),
-        ("app/tui/session/coordinator.py", "TuiSessionCoordinator"),
-        ("app/tui/session/restore.py", "SessionRestoreMixin"),
-    }
-)
+#: 水平切分基类（*Mixin 或继承 *Host 的基类）白名单已永久清零，禁止新增。
+ALLOWED_HORIZONTAL_BASES: frozenset[tuple[str, str]] = frozenset()
 
 
 def _scan_inventory() -> tuple[set[str], set[tuple[str, str]]]:
@@ -103,9 +62,7 @@ def _scan_inventory() -> tuple[set[str], set[tuple[str, str]]]:
     horizontal = {
         key
         for key in class_bases
-        if key not in AGGREGATE_CLASSES
-        and key[0] not in host_files
-        and ("Mixin" in key[1] or _inherits_host(key))
+        if key[0] not in host_files and ("Mixin" in key[1] or _inherits_host(key))
     }
     return host_files, horizontal
 
@@ -117,18 +74,14 @@ def test_scan_has_content() -> None:
 
 
 def test_host_file_ratchet() -> None:
-    """禁止新增 Host 桩文件；删除后须同步移出白名单。"""
+    """禁止新增 Host 桩文件。"""
     actual_hosts, _ = _scan_inventory()
     added = sorted(actual_hosts - ALLOWED_HOST_FILES)
-    stale = sorted(ALLOWED_HOST_FILES - actual_hosts)
     assert not added, f"检测到新增 Host 桩文件: {added}"
-    assert not stale, f"以下 Host 桩文件已消除，请从 ALLOWED_HOST_FILES 移除: {stale}"
 
 
 def test_horizontal_base_ratchet() -> None:
-    """禁止新增 *Mixin 或继承 Host 的水平切分基类；消除后须同步移出白名单。"""
+    """禁止新增 *Mixin 或继承 Host 的水平切分基类。"""
     _, actual_horizontal = _scan_inventory()
     added = sorted(actual_horizontal - ALLOWED_HORIZONTAL_BASES)
-    stale = sorted(ALLOWED_HORIZONTAL_BASES - actual_horizontal)
     assert not added, f"检测到新增 Mixin/Host 派生基类: {added}"
-    assert not stale, f"以下基类已消除，请从 ALLOWED_HORIZONTAL_BASES 移除: {stale}"

@@ -4,69 +4,128 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+from collections.abc import Callable
 from typing import Any
 
 from tenon.app.tasks.modes import TaskMode
 
+from ..app_state import TuiAppState
 from .admin import TuiAdminCommandCoordinator
-from .interaction import _COMMANDS
 from .parser import Command, help_text
+from .registry import _COMMANDS
 from .skills import TuiSkillCommandCoordinator
 from .status import TuiStatusCommandCoordinator
 
 
-class TuiCommandCoordinator(
-    TuiStatusCommandCoordinator,
-    TuiSkillCommandCoordinator,
-    TuiAdminCommandCoordinator,
-):
-    """分派非会话命令；状态和技能由专门协作者处理。"""
+class TuiCommandCoordinator:
+    """分派非会话命令；状态、技能和维护命令由显式持有的协作者处理。"""
 
-    def _cmd_help(self, cmd: Command) -> None:
-        self.model.append_info(help_text(_COMMANDS))
+    def __init__(
+        self,
+        state: TuiAppState,
+        *,
+        track_task: Callable[[asyncio.Task[Any]], asyncio.Task[Any]],
+        schedule_render: Callable[[], None],
+        transcript_width: Callable[[], int],
+        refresh_skills: Callable[[], None],
+        run_conversation: Callable[..., None],
+        open_inline_picker: Callable[[str], None],
+        picker_candidates: Callable[[str], list[str]],
+    ) -> None:
+        self._state = state
+        self._track_task = track_task
+        self._schedule_render = schedule_render
+        self._refresh_skills = refresh_skills
+        self._run_conversation = run_conversation
+        self._open_inline_picker = open_inline_picker
+        self._picker_candidates = picker_candidates
+        self.status = TuiStatusCommandCoordinator(state)
+        self.skills = TuiSkillCommandCoordinator(
+            state,
+            track_task=track_task,
+            schedule_render=schedule_render,
+            refresh_skills=refresh_skills,
+            transcript_width=transcript_width,
+        )
+        self.admin = TuiAdminCommandCoordinator(
+            state,
+            track_task=track_task,
+            schedule_render=schedule_render,
+            transcript_width=transcript_width,
+            refresh_model_capabilities=self.refresh_model_capabilities,
+        )
 
-    def _cmd_ask(self, cmd: Command) -> None:
+    def cmd_help(self, cmd: Command) -> None:
+        self._state.model.append_info(help_text(_COMMANDS))
+
+    def cmd_ask(self, cmd: Command) -> None:
         self._run_with_explicit_mode(cmd, TaskMode.ASK)
 
-    def _cmd_plan(self, cmd: Command) -> None:
+    def cmd_plan(self, cmd: Command) -> None:
         self._run_with_explicit_mode(cmd, TaskMode.PLAN)
 
-    def _cmd_code(self, cmd: Command) -> None:
+    def cmd_code(self, cmd: Command) -> None:
         self._run_with_explicit_mode(cmd, TaskMode.CODE)
 
     def _run_with_explicit_mode(self, cmd: Command, mode: TaskMode) -> None:
         if not cmd.args:
-            self.model.append_info(f"用法: /{mode.value} <消息>")
+            self._state.model.append_info(f"用法: /{mode.value} <消息>")
             return
         self._run_conversation(" ".join(cmd.args), mode=mode)
 
-    def _cmd_mode(self, cmd: Command) -> None:
+    def cmd_mode(self, cmd: Command) -> None:
+        state = self._state
         if not cmd.args:
-            self.model.append_info(f"当前模式: {self._task_mode.value}")
+            state.model.append_info(f"当前模式: {state.task_mode.value}")
             return
         try:
-            self._task_mode = TaskMode(cmd.args[0].lower())
+            state.task_mode = TaskMode(cmd.args[0].lower())
         except ValueError:
-            self.model.append_info("未知模式；可选 ask、plan、code、auto")
+            state.model.append_info("未知模式；可选 ask、plan、code、auto")
             return
-        self.model.status.mode = self._task_mode.value
-        self.model.append_info(f"已切换到 {self._task_mode.value} 模式")
+        state.model.status.mode = state.task_mode.value
+        state.model.append_info(f"已切换到 {state.task_mode.value} 模式")
 
-    def _cmd_clear(self, cmd: Command) -> None:
-        self.model.transcript.clear()
+    def cmd_clear(self, cmd: Command) -> None:
+        self._state.model.transcript.clear()
 
-    def _cmd_mcp(self, cmd: Command) -> None:
+    def cmd_status(self, cmd: Command) -> None:
+        self.status.cmd_status(cmd)
+
+    def cmd_context(self, cmd: Command) -> None:
+        self.status.cmd_context(cmd)
+
+    def cmd_skills(self, cmd: Command) -> None:
+        self.skills.cmd_skills(cmd)
+
+    def cmd_undo(self, cmd: Command) -> None:
+        self.admin.cmd_undo(cmd)
+
+    def cmd_export(self, cmd: Command) -> None:
+        self.admin.cmd_export(cmd)
+
+    def cmd_subagents(self, cmd: Command) -> None:
+        self.admin.cmd_subagents(cmd)
+
+    def cmd_context_window(self, cmd: Command) -> None:
+        self.admin.cmd_context_window(cmd)
+
+    def reload_mcp(self) -> None:
+        self.admin.reload_mcp()
+
+    def cmd_mcp(self, cmd: Command) -> None:
+        state = self._state
         if cmd.args and cmd.args[0] in {"reload", "reconnect"}:
-            self._reload_mcp()
+            self.reload_mcp()
             return
         grouped: dict[str, list[str]] = {}
-        for tool in self._manager.tools:
+        for tool in state.manager.tools:
             name = getattr(tool, "name", "")
             if name.startswith("mcp__"):
                 _, server, tool_name = (*name.split("__", 2), "?")[:3]
                 grouped.setdefault(server, []).append(tool_name)
-        if not grouped and not self._mcp_diagnostics:
-            self.model.append_info("MCP: (未配置 server)")
+        if not grouped and not state.mcp_diagnostics:
+            state.model.append_info("MCP: (未配置 server)")
             return
         lines = ["MCP server:"]
         lines.extend(
@@ -74,102 +133,104 @@ class TuiCommandCoordinator(
         )
         if not grouped:
             lines.append("  (无已连接 server)")
-        if self._mcp_diagnostics:
-            lines.extend(["诊断:", *(f"  {message}" for message in self._mcp_diagnostics)])
-        self.model.append_info("\n".join(lines))
+        if state.mcp_diagnostics:
+            lines.extend(["诊断:", *(f"  {message}" for message in state.mcp_diagnostics)])
+        state.model.append_info("\n".join(lines))
 
-    def _cmd_tools(self, cmd: Command) -> None:
-        names = [getattr(tool, "name", "") for tool in self._manager.tools]
-        self.model.append_info(
+    def cmd_tools(self, cmd: Command) -> None:
+        names = [getattr(tool, "name", "") for tool in self._state.manager.tools]
+        self._state.model.append_info(
             "可用工具: " + ", ".join(name for name in names if name)
             if any(names)
             else "可用工具: (无)"
         )
 
-    def _cmd_provider(self, cmd: Command) -> None:
+    def cmd_provider(self, cmd: Command) -> None:
         self._select_or_apply_config(cmd, "provider")
 
-    def _cmd_model(self, cmd: Command) -> None:
+    def cmd_model(self, cmd: Command) -> None:
         self._select_or_apply_config(cmd, "model")
 
-    def _cmd_effort(self, cmd: Command) -> None:
+    def cmd_effort(self, cmd: Command) -> None:
         self._select_or_apply_config(cmd, "effort")
 
     def _select_or_apply_config(self, cmd: Command, field: str) -> None:
         if not cmd.args:
             self._open_inline_picker(field)
             return
-        self._apply_config(**{field: cmd.args[0]})
+        self.apply_config(**{field: cmd.args[0]})
 
-    def _cmd_login(self, cmd: Command) -> None:
+    def cmd_login(self, cmd: Command) -> None:
         if not cmd.args:
             self._open_inline_picker("login")
             return
         provider = cmd.args[0]
         if provider not in self._picker_candidates("login"):
-            self.model.append_info(f"未知 provider: {provider}")
+            self._state.model.append_info(f"未知 provider: {provider}")
             return
-        self._begin_login(provider)
+        self.begin_login(provider)
 
-    def _begin_login(self, provider: str) -> None:
+    def begin_login(self, provider: str) -> None:
+        state = self._state
         if provider == "fake":
-            self.model.append_info("fake 无需密钥")
+            state.model.append_info("fake 无需密钥")
             self._schedule_render()
             return
-        self._login_pending, self._suggestions = provider, []
-        self._backend.set_suggestions([])
-        self._backend.set_input_mask(True)
-        self._backend.set_input_placeholder(
+        state.login_pending, state.suggestions = provider, []
+        state.backend.set_suggestions([])
+        state.backend.set_input_mask(True)
+        state.backend.set_input_placeholder(
             f"输入 {provider.upper()}_API_KEY,Enter 保存 / Esc 取消"
         )
-        self.model.append_info(f"/login {provider}:请输入 API key(输入将隐藏)")
+        state.model.append_info(f"/login {provider}:请输入 API key(输入将隐藏)")
         self._schedule_render()
 
-    def _end_login(self) -> None:
-        self._login_pending = None
-        self._backend.set_input_mask(False)
+    def end_login(self) -> None:
+        self._state.login_pending = None
+        self._state.backend.set_input_mask(False)
 
-    def _apply_config(
+    def apply_config(
         self, *, provider: str | None = None, model: str | None = None, effort: str | None = None
     ) -> bool:
-        if self._rebuild_ports is None:
-            self.model.append_info("当前环境不支持热切换(未注入端口重建器)")
+        state = self._state
+        if state.rebuild_ports is None:
+            state.model.append_info("当前环境不支持热切换(未注入端口重建器)")
             return False
         try:
-            self._pending_provider = provider if provider is not None else self._provider
-            result = (self._rebuild_ports_async or self._rebuild_ports)(provider, model, effort)
+            state.pending_provider = provider if provider is not None else state.provider
+            result = (state.rebuild_ports_async or state.rebuild_ports)(provider, model, effort)
             if inspect.isawaitable(result):
                 self._track_task(
                     asyncio.get_running_loop().create_task(self._finish_async_config(result))
                 )
-                if self.model.running:
+                if state.model.running:
                     # 空闲时切换几乎瞬时完成,只在确实需要等旧回合收尾时提示。
-                    self.model.append_info("正在等待当前运行收尾并切换配置...")
+                    state.model.append_info("正在等待当前运行收尾并切换配置...")
                 self._schedule_render()
                 return True
             new_model, new_effort = result
         except ValueError as exc:
-            self.model.append_info(str(exc))
+            state.model.append_info(str(exc))
             return False
-        self._finish_config(new_model, new_effort)
+        self.finish_config(new_model, new_effort)
         return True
 
     async def _finish_async_config(self, result: Any) -> None:
         try:
-            self._finish_config(*(await result))
+            self.finish_config(*(await result))
         except ValueError as exc:
-            self.model.append_info(str(exc))
+            self._state.model.append_info(str(exc))
         self._schedule_render()
 
-    def _finish_config(self, model: str, effort: str) -> None:
-        self.model.status.model, self.model.status.effort = model, effort
-        provider = getattr(self, "_pending_provider", self._provider)
-        self._provider = provider or self._provider
-        self._refresh_model_capabilities(self._provider, model, effort)
+    def finish_config(self, model: str, effort: str) -> None:
+        state = self._state
+        state.model.status.model, state.model.status.effort = model, effort
+        state.provider = state.pending_provider or state.provider
+        self.refresh_model_capabilities(state.provider, model, effort)
         self._refresh_skills()
-        self.model.append_info("已切换配置")
+        state.model.append_info("已切换配置")
 
-    def _refresh_model_capabilities(self, provider: str | None, model: str, effort: str) -> None:
-        resolver = getattr(self, "_resolve_model_capabilities", None)
+    def refresh_model_capabilities(self, provider: str | None, model: str, effort: str) -> None:
+        resolver = self._state.resolve_model_capabilities
         if callable(resolver):
-            self.model.status.model_capabilities = resolver(provider, model, effort)
+            self._state.model.status.model_capabilities = resolver(provider, model, effort)

@@ -1,7 +1,7 @@
 """app/tui/application.py:TuiApp——装配协调器、注册 backend 回调并管理顶层生命周期。
 
-具体输入、命令、会话、任务和渲染职责由同层协调器承接；本模块只保留
-``TuiBackend`` 回调注册、事件桥接和退出生命周期。
+具体输入、命令、会话、任务和渲染职责由显式持有的协作者承接；本模块只保留
+``TuiBackend`` 回调注册、事件桥接和顶层委托门面。
 
 分层约束:本模块可 import session/core/backend,禁止 import 具体引擎。
 """
@@ -13,44 +13,39 @@ from collections.abc import Callable
 from typing import Any
 
 from tenon.app.skills.models import Skill
-from tenon.app.tasks.modes import TaskMode
-from tenon.app.tasks.supervisor import TaskSupervisor
 from tenon.core.contracts.events import AgentEvent, EventType
 
-from .commands.coordinator import TuiCommandCoordinator
+from .app_state import TuiAppState
 from .commands.interaction import (
     _SUGGESTION_WINDOW as _SUGGESTION_WINDOW,
 )
-from .commands.interaction import (
-    TuiInteractionCoordinator,
-)
-from .lifecycle import TuiShutdownMixin
 from .ports.admin import TuiAdminPort
 from .ports.backend import TuiBackend
 from .presentation.blocks import SubagentBlock, ToolCallBlock, ToolGroupBlock
 from .presentation.status import FooterInfo
 from .rendering.coordinator import TuiEventBuffer, TuiRenderCoordinator
-from .session.conversation import TuiConversationCoordinator
-from .session.coordinator import TuiSessionCoordinator
 from .state.model import TuiModel
+from .wiring import build_tui_controllers
 
 #: 退出文档的兜底宽度(视口尺寸不可用时)。
 _DEFAULT_EXIT_WIDTH = 120
 
 
-class TuiApp(
-    TuiConversationCoordinator,
-    TuiSessionCoordinator,
-    TuiCommandCoordinator,
-    TuiInteractionCoordinator,
-    TuiShutdownMixin,
-):
+class TuiApp:
     """把会话事件流驱动成组件渲染 + 输入/打断/退出的视图逻辑。"""
 
     @property
     def _activity_task(self) -> asyncio.Task[None] | None:
         """提供给测试和内部观测的活动任务视图。"""
         return self._render_coordinator.activity_task
+
+    @property
+    def _candidates(self) -> dict[str, Any]:
+        return self._state.candidates
+
+    @_candidates.setter
+    def _candidates(self, value: dict[str, Any]) -> None:
+        self._state.candidates = value
 
     def __init__(
         self,
@@ -72,62 +67,61 @@ class TuiApp(
         | None = None,
         admin: TuiAdminPort | None = None,
     ) -> None:
-        """初始化 TUI 状态、回调和组合根注入的适配器。"""
+        """初始化 TUI 共享状态、协作者和组合根注入的适配器。"""
+        self.model = TuiModel()
+        self.model.status.apply_footer(footer)
         self._manager = manager
         self._backend = backend
         self._rebuild_ports = rebuild_ports
         self._rebuild_ports_async = rebuild_ports_async
-        self._candidates = candidates or {}
-        self._agents_sources = agents_sources or []
-        self._skills = list(skills[0]) if skills else []
-        self._skill_diagnostics = list(skills[1]) if skills else []
-        self._mcp_diagnostics = list(mcp_diagnostics or [])
-        self._skills_by_name = {s.name: s for s in self._skills}
         self._save_key = save_key
         self._configured_providers = set(configured_providers or [])
-        self._refresh_skills_callback = refresh_skills
-        self._package_action = package_action
-        self._close_runtime = close_runtime
-        self._resolve_model_capabilities = resolve_model_capabilities
-        self._admin = admin
-        self._task_mode = TaskMode.AUTO
-        self._task_active = False
-        self._task_supervisor: TaskSupervisor | None = None
-        #: 待输入密钥的 provider(/login 登录态;None = 普通输入)。
-        self._login_pending: str | None = None
-        self._suggestions: list[str] = []
-        self._suggestion_index = 0
-        #: 建议浮层候选语境:"command" = 命令名补全,"value" = picker 值候选。
-        self._suggestion_kind = "command"
-        # 确认填入后抑制下一次建议重算(set_input_text 的异步变更通知不重弹浮层,D1)。
-        self._suppress_next_suggestions = False
-        #: 最近一次输入内容(值语境确认时据此还原命令名)。
-        self._last_text = ""
-        self._provider = footer.provider if footer is not None else ""
-        #: 当前待确认请求(confirmation_requested 的 payload;None = 无确认条)。
-        self._pending_confirmation: dict[str, Any] | None = None
-        self._restore_task: asyncio.Task[None] | None = None
-        self._conversation_task: asyncio.Task[None] | None = None
-        self._session_action_task: asyncio.Task[None] | None = None
-        self._package_task: asyncio.Task[None] | None = None
-        self._shutdown_task: asyncio.Task[None] | None = None
-        self._background_tasks: set[asyncio.Task[Any]] = set()
-        self._unsubscribe: Callable[[], None] | None = None
-        self._shutdown_started = False
-        self._shutdown_complete = False
-        self._accepting_input = True
-        self.model = TuiModel()
-        self.model.status.apply_footer(footer)
+        skill_list = list(skills[0]) if skills else []
         self._event_buffer = TuiEventBuffer(self._apply_event)
         self._render_coordinator = TuiRenderCoordinator(
             self.model,
-            self._backend,
-            sync_status=self._sync_context_status,
+            backend,
+            sync_status=lambda: self._sessions.sync_context_status(),
             before_render=self._event_buffer_flush,
         )
+        self._state = TuiAppState(
+            model=self.model,
+            manager=manager,
+            backend=backend,
+            event_buffer=self._event_buffer,
+            render_coordinator=self._render_coordinator,
+            rebuild_ports=rebuild_ports,
+            rebuild_ports_async=rebuild_ports_async,
+            candidates=candidates or {},
+            agents_sources=agents_sources or [],
+            skills=skill_list,
+            skill_diagnostics=list(skills[1]) if skills else [],
+            skills_by_name={skill.name: skill for skill in skill_list},
+            mcp_diagnostics=list(mcp_diagnostics or []),
+            save_key=save_key,
+            configured_providers=self._configured_providers,
+            refresh_skills_callback=refresh_skills,
+            package_action=package_action,
+            close_runtime=close_runtime,
+            resolve_model_capabilities=resolve_model_capabilities,
+            admin=admin,
+            provider=footer.provider if footer is not None else "",
+        )
+        controllers = build_tui_controllers(
+            self._state,
+            stop_runtime_activity=self._stop_runtime_activity,
+            transcript_width=self._transcript_width,
+            schedule_render=lambda: self._schedule_render(),
+            flush_render_now=lambda: self._flush_render_now(),
+        )
+        self._shutdown = controllers.shutdown
+        self._conversation = controllers.conversation
+        self._sessions = controllers.sessions
+        self._commands = controllers.commands
+        self._interaction = controllers.interaction
         self._hydrate_current_session()
-        self._sync_context_status()
-        self._unsubscribe = self._manager.subscribe(self._on_event)
+        self._sessions.sync_context_status()
+        self._state.unsubscribe = self._manager.subscribe(self._on_event)
 
     # -- 生命周期 ----------------------------------------------------------
     def start(self) -> None:
@@ -144,6 +138,10 @@ class TuiApp(
         self._backend.on_confirmation_response(self._on_confirmation_response)
         self._backend.run()
 
+    async def shutdown(self) -> None:
+        """Stop TUI work, release runtime ownership, then leave the backend."""
+        await self._shutdown.shutdown()
+
     def _click(self, row: int) -> None:
         """点击 transcript 某行:若命中工具块则切换折叠(design D4)。"""
         block = self.model.transcript.block_at(row)
@@ -152,11 +150,7 @@ class TuiApp(
             self._schedule_render()
 
     def _on_scroll(self, delta: int) -> None:
-        """滚动输入(滚轮/PageUp/PageDown)→ transcript 视口移动(design T-47)。
-
-        ``Transcript.scroll`` 内处理 follow 翻转(上滚解除跟随),``render`` 内
-        处理滚到底恢复跟随;引擎层已按焦点分派,这里无需区分输入来源。
-        """
+        """滚动输入(滚轮/PageUp/PageDown)→ transcript 视口移动(design T-47)。"""
         self.model.transcript.scroll(delta)
         self._schedule_render()
 
@@ -169,15 +163,14 @@ class TuiApp(
         if ev_type == EventType.CONFIRMATION_REQUESTED:
             self._show_confirmation(dict(event.payload or {}))
         elif ev_type in (EventType.TURN_END, EventType.RUN_CANCELLED, EventType.ERROR):
-            # 终态事件:确认条必然已无意义(abort 时循环随 CancelledError 退出)。
-            if self._pending_confirmation is not None:
+            if self._state.pending_confirmation is not None:
                 self._clear_confirmation()
         self.model.apply(event)
         self._sync_activity_timer()
         self._render_coordinator.sync_status_timer()
 
     def _on_event(self, event: Any) -> None:
-        if self._shutdown_complete or self._shutdown_started:
+        if self._state.shutdown_complete or self._state.shutdown_started:
             return
         if getattr(event, "type", None) in {
             EventType.TEXT_DELTA,
@@ -188,37 +181,15 @@ class TuiApp(
             EventType.ERROR,
             EventType.RUN_CANCELLED,
         }:
-            # 停止低频活动动画不需要等待正文归约,避免旧动画任务占用下一轮 loop。
             self._stop_activity_timer()
         self._event_buffer.push(event)
         self._schedule_render()
-
-    async def shutdown(self) -> None:
-        """Stop TUI work, release runtime ownership, then leave the backend."""
-        if self._shutdown_complete or self._shutdown_started:
-            return
-        self._shutdown_started = True
-        self._accepting_input = False
-        self._stop_runtime_activity()
-        tasks = self._collect_shutdown_tasks()
-        await self._cancel_tasks(tasks)
-        self._release_subscription()
-        await self._close_owned_runtime()
-        self._finish_shutdown()
 
     def _stop_runtime_activity(self) -> None:
         self._stop_activity_timer()
         self._render_coordinator.stop_status_timer()
         self._render_coordinator.cancel_pending_render()
         self._clear_confirmation()
-
-    def _collect_shutdown_tasks(self) -> list[asyncio.Task[Any]]:
-        tasks = self._pending_tasks()
-        current = asyncio.current_task()
-        for task in tuple(self._background_tasks):
-            if task is not current and not task.done() and task not in tasks:
-                tasks.append(task)
-        return tasks
 
     def _sync_activity_timer(self) -> None:
         self._render_coordinator.sync_activity_timer()
@@ -238,3 +209,60 @@ class TuiApp(
     def _transcript_width(self) -> int:
         width, _ = self._backend.transcript_size()
         return width or _DEFAULT_EXIT_WIDTH
+
+    def _submit(self, text: str) -> None:
+        self._interaction.submit(text)
+
+    def _interrupt(self) -> None:
+        self._conversation.interrupt()
+
+    def _quit(self) -> None:
+        self._conversation.quit()
+
+    def _on_input_changed(self, text: str) -> None:
+        self._interaction.on_input_changed(text)
+
+    def _on_suggestion_navigate(self, delta: int) -> None:
+        self._interaction.on_suggestion_navigate(delta)
+
+    def _on_suggestion_confirm(self) -> None:
+        self._interaction.on_suggestion_confirm()
+
+    def _render_suggestions(self) -> None:
+        self._interaction.render_suggestions()
+
+    def _on_confirmation_response(self, approved: bool) -> None:
+        self._conversation.on_confirmation_response(approved)
+
+    def _show_confirmation(self, payload: dict[str, Any]) -> None:
+        self._conversation.show_confirmation(payload)
+
+    def _clear_confirmation(self) -> None:
+        self._conversation.clear_confirmation()
+
+    def _apply_config(
+        self,
+        *,
+        provider: str | None = None,
+        model: str | None = None,
+        effort: str | None = None,
+    ) -> bool:
+        return self._commands.apply_config(provider=provider, model=model, effort=effort)
+
+    def _finish_config(self, model: str, effort: str) -> None:
+        self._commands.finish_config(model, effort)
+
+    def _hydrate_current_session(self) -> None:
+        self._sessions.hydrate_current_session()
+
+    async def _restore_large_session(self, session: Any) -> None:
+        await self._sessions.restore_large_session(session)
+
+    def _schedule_session_action(self, method_name: str, message: Any, *args: Any) -> bool:
+        return self._sessions.schedule_session_action(method_name, message, *args)
+
+    async def _run_compact(self, session: Any) -> None:
+        await self._sessions.run_compact(session)
+
+    async def _run_retry(self, session: Any) -> None:
+        await self._sessions.run_retry(session)

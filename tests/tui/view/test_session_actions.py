@@ -30,10 +30,10 @@ def test_compact_without_current_session():
     app, _backend, manager = _make_app()
     manager.current = None
 
-    app._cmd_compact(Command("compact", ()))
+    app._sessions.cmd_compact(Command("compact", ()))
 
     assert "(无当前会话)" in _text(app)
-    assert app._session_action_task is None
+    assert app._state.session_action_task is None
 
 
 def test_compact_with_session_lacking_compact_api():
@@ -41,7 +41,7 @@ def test_compact_with_session_lacking_compact_api():
     app, _backend, manager = _make_app()
     manager.current = SimpleNamespace(session_id="s-1")
 
-    app._cmd_compact(Command("compact", ()))
+    app._sessions.cmd_compact(Command("compact", ()))
 
     assert "不支持压缩" in _text(app)
 
@@ -84,7 +84,7 @@ def test_output_next_without_more_pages():
     app, _backend, _manager = _make_app()
     app.model.page_output = lambda delta, call_id=None: False  # type: ignore[method-assign]
 
-    app._cmd_output(Command("output", ("next",)))
+    app._sessions.cmd_output(Command("output", ("next",)))
 
     assert "没有更多输出页" in _text(app)
 
@@ -100,7 +100,7 @@ def test_output_prev_passes_negative_delta():
 
     app.model.page_output = page_output  # type: ignore[method-assign]
 
-    app._cmd_output(Command("output", ("prev", "call-9")))
+    app._sessions.cmd_output(Command("output", ("prev", "call-9")))
 
     assert calls == [(-1, "call-9")]
     assert "没有更多输出页" not in _text(app)
@@ -110,7 +110,7 @@ def test_output_export_requires_path():
     """/output export 缺路径 → 用法提示。"""
     app, _backend, _manager = _make_app()
 
-    app._cmd_output(Command("output", ("export",)))
+    app._sessions.cmd_output(Command("output", ("export",)))
 
     assert "用法: /output export <path> [tool-call-id]" in _text(app)
 
@@ -122,7 +122,7 @@ def test_output_export_success_reports_path():
         lambda path, call_id=None: "/tmp/out.txt"
     )
 
-    app._cmd_output(Command("output", ("export", "/tmp/out.txt")))
+    app._sessions.cmd_output(Command("output", ("export", "/tmp/out.txt")))
 
     assert "已导出工具输出: /tmp/out.txt" in _text(app)
 
@@ -136,7 +136,7 @@ def test_output_export_oserror_is_reported():
 
     app.model.export_output = failing_export  # type: ignore[method-assign]
 
-    app._cmd_output(Command("output", ("export", "/root/x")))
+    app._sessions.cmd_output(Command("output", ("export", "/root/x")))
 
     assert "输出导出失败: permission denied" in _text(app)
 
@@ -145,7 +145,7 @@ def test_output_unknown_action_shows_usage():
     """/output 未知动作 → 用法提示。"""
     app, _backend, _manager = _make_app()
 
-    app._cmd_output(Command("output", ("sideways",)))
+    app._sessions.cmd_output(Command("output", ("sideways",)))
 
     assert "用法: /output next|prev" in _text(app)
 
@@ -164,7 +164,7 @@ async def test_retry_dispatches_when_failure_is_retryable():
     manager.current.last_failure = {"retryable": True, "prompt": "p"}
     manager.current.retry = retry  # type: ignore[method-assign]
 
-    app._cmd_retry(Command("retry", ()))
+    app._sessions.cmd_retry(Command("retry", ()))
     for _ in range(10):
         await asyncio.sleep(0)
 
@@ -176,7 +176,7 @@ def test_retry_without_failure_suggests_continue():
     app, _backend, manager = _make_app()
     manager.current.last_failure = None
 
-    app._cmd_retry(Command("retry", ()))
+    app._sessions.cmd_retry(Command("retry", ()))
 
     assert "不可安全重试" in _text(app)
 
@@ -210,7 +210,7 @@ def test_continue_requires_message():
     """/continue 无参数 → 用法提示,不发起对话。"""
     app, _backend, manager = _make_app()
 
-    app._cmd_continue(Command("continue", ()))
+    app._sessions.cmd_continue(Command("continue", ()))
 
     assert "用法: /continue <新消息>" in _text(app)
     assert manager.current.run_texts == []
@@ -224,7 +224,7 @@ def test_fork_without_current_session():
     app, _backend, manager = _make_app()
     manager.current = None
 
-    app._cmd_fork(Command("fork", ()))
+    app._sessions.cmd_fork(Command("fork", ()))
 
     assert "(无当前会话)" in _text(app)
     assert manager.fork_calls == []
@@ -239,7 +239,7 @@ def test_fork_value_error_is_reported():
 
     manager.fork = failing_fork  # type: ignore[method-assign]
 
-    app._cmd_fork(Command("fork", ("m-1",)))
+    app._sessions.cmd_fork(Command("fork", ("m-1",)))
 
     assert "消息不存在: m-1" in _text(app)
 
@@ -249,7 +249,7 @@ def test_fork_sync_fallback_keeps_original_and_switch():
     app, _backend, manager = _make_app()
     original = manager.current
 
-    app._cmd_fork(Command("fork", ()))
+    app._sessions.cmd_fork(Command("fork", ()))
 
     assert manager.fork_calls == [(original.session_id, None)]
     assert "原会话保留" in _text(app)
@@ -298,7 +298,7 @@ async def test_schedule_session_action_runs_and_hydrates():
 
     assert queued is True
     assert "已分叉" in _text(app)
-    assert app._session_action_task is None
+    assert app._state.session_action_task is None
 
 
 async def test_schedule_session_action_rejects_concurrent_request():
@@ -310,14 +310,14 @@ async def test_schedule_session_action_rejects_concurrent_request():
     async def pending() -> None:
         await asyncio.sleep(1)
 
-    app._session_action_task = asyncio.get_running_loop().create_task(pending())
+    app._state.session_action_task = asyncio.get_running_loop().create_task(pending())
     try:
         queued = app._schedule_session_action("fork_async", lambda session: "x")
         assert queued is True
         assert "正在等待上一个会话操作完成" in _text(app)
     finally:
-        app._session_action_task.cancel()
-        await asyncio.gather(app._session_action_task, return_exceptions=True)
+        app._state.session_action_task.cancel()
+        await asyncio.gather(app._state.session_action_task, return_exceptions=True)
 
 
 async def test_schedule_session_action_reports_value_error():

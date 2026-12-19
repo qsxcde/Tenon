@@ -127,7 +127,7 @@ def test_bare_slash_shows_all_commands():
     app, backend, _ = _make_app()
     backend.input_changed("/")
     # 候选列表 = 注册表全量(原序),不按排名截断。
-    assert app._suggestions == list(default_registry())
+    assert app._state.suggestions == list(default_registry())
 
 
 def test_unknown_command_reports_hint():
@@ -149,7 +149,7 @@ def test_command_handler_failure_is_isolated():
     def explode(cmd):
         raise RuntimeError("boom")
 
-    app._cmd_help = explode  # type: ignore[method-assign]
+    app._commands.cmd_help = explode  # type: ignore[method-assign]
 
     backend.submit("/help")
 

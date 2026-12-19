@@ -7,50 +7,55 @@ from typing import Any
 from tenon.app.context_diagnostics import format_context_diagnostics
 from tenon.core.context.diagnostics import ContextDiagnostics
 
+from ..app_state import TuiAppState
 from ..state.runtime import phase_label
-from .host import TuiAppHost
 from .model_capabilities import append_model_capability_lines
 from .parser import Command
 
 
-class TuiStatusCommandCoordinator(TuiAppHost):
-    """只负责把应用状态投影为 `/status` 文本。"""
+class TuiStatusCommandCoordinator:
+    """只负责把应用状态投影为 `/status` 与 `/context` 文本。"""
 
-    def _cmd_status(self, cmd: Command) -> None:
-        session = self._manager.current
-        runtime = self.model.runtime
-        model = self.model.status.model or "(未配置)"
-        effort = self.model.status.effort or ""
+    def __init__(self, state: TuiAppState) -> None:
+        self._state = state
+
+    def cmd_status(self, cmd: Command) -> None:
+        state = self._state
+        session = state.manager.current
+        runtime = state.model.runtime
+        model = state.model.status.model or "(未配置)"
+        effort = state.model.status.effort or ""
         lines = [
             f"会话: {session.session_id if session is not None else '(无会话)'}",
             f"状态: {phase_label(runtime.phase)}",
-            f"模式: {self._task_mode.value}",
+            f"模式: {state.task_mode.value}",
             f"模型: {model} {effort}".rstrip(),
         ]
-        if self.model.status.task_phase:
+        if state.model.status.task_phase:
             lines.append(
-                f"任务: {self.model.status.task_phase}"
-                f" {self.model.status.task_command or self.model.status.task_message}".rstrip()
+                f"任务: {state.model.status.task_phase}"
+                f" {state.model.status.task_command or state.model.status.task_message}".rstrip()
             )
         append_model_capability_lines(
-            lines, getattr(self.model.status, "model_capabilities", None), session
+            lines, getattr(state.model.status, "model_capabilities", None), session
         )
         self._append_runtime_lines(lines, runtime)
         self._append_tool_capability_lines(lines)
         self._append_context_lines(lines)
         lines.append(f"用量: {self._usage_line(session)}")
-        self.model.append_info("\n".join(lines))
+        state.model.append_info("\n".join(lines))
 
-    def _cmd_context(self, cmd: Command) -> None:
+    def cmd_context(self, cmd: Command) -> None:
         """Show the complete read-only context diagnostics block."""
-        session = self._manager.current
+        state = self._state
+        session = state.manager.current
         diagnostics = getattr(session, "context_diagnostics", None)
         if not isinstance(diagnostics, ContextDiagnostics):
-            diagnostics = self.model.context_diagnostics
-        self.model.append_info("\n".join(format_context_diagnostics(diagnostics)))
+            diagnostics = state.model.context_diagnostics
+        state.model.append_info("\n".join(format_context_diagnostics(diagnostics)))
 
     def _append_runtime_lines(self, lines: list[str], runtime: Any) -> None:
-        render, output = self.model.render_stats, self.model.output_stats
+        render, output = self._state.model.render_stats, self._state.model.output_stats
         if runtime.phase == "idle" and not runtime.error_code:
             lines.append(
                 f"诊断: 阶段 空闲 · 渲染 {int(render.get('frames', 0))} 帧 · "
@@ -90,22 +95,23 @@ class TuiStatusCommandCoordinator(TuiAppHost):
         )
 
     def _append_context_lines(self, lines: list[str]) -> None:
-        if self._agents_sources:
-            lines.extend(["上下文文件:", *(f"  {source}" for source in self._agents_sources)])
+        state = self._state
+        if state.agents_sources:
+            lines.extend(["上下文文件:", *(f"  {source}" for source in state.agents_sources)])
         else:
             lines.append("上下文文件: (无)")
-        if self._skills:
+        if state.skills:
             lines.append("技能:")
             self._append_skill_lines(lines)
         else:
             lines.append("技能: (无)")
-        if self._skill_diagnostics:
-            lines.extend(["技能诊断:", *(f"  {message}" for message in self._skill_diagnostics)])
-        if self._mcp_diagnostics:
-            lines.extend(["MCP:", *(f"  {message}" for message in self._mcp_diagnostics)])
+        if state.skill_diagnostics:
+            lines.extend(["技能诊断:", *(f"  {message}" for message in state.skill_diagnostics)])
+        if state.mcp_diagnostics:
+            lines.extend(["MCP:", *(f"  {message}" for message in state.mcp_diagnostics)])
 
     def _append_tool_capability_lines(self, lines: list[str]) -> None:
-        capabilities = getattr(self._manager, "tool_capabilities", None)
+        capabilities = getattr(self._state.manager, "tool_capabilities", None)
         if capabilities is None:
             return
         labels = {
@@ -124,7 +130,8 @@ class TuiStatusCommandCoordinator(TuiAppHost):
             lines.append(f"  {label}: {state} · {item.code} · {item.message}{detail}")
 
     def _append_skill_lines(self, lines: list[str]) -> None:
-        bootstrap = next((skill for skill in self._skills if skill.bootstrap), None)
+        skills = self._state.skills
+        bootstrap = next((skill for skill in skills if skill.bootstrap), None)
         if bootstrap is not None:
             from tenon.app.skills.runtime import TenonAdapter
 
@@ -133,9 +140,9 @@ class TuiStatusCommandCoordinator(TuiAppHost):
             missing = [name for name, enabled in adapter.capabilities().items() if not enabled]
             if missing:
                 lines.append(f"  未提供能力: {', '.join(missing)}")
-        if any(skill.package_id for skill in self._skills):
+        if any(skill.package_id for skill in skills):
             lines.append("  Package 扩展: 未执行第三方插件代码")
-        for skill in self._skills:
+        for skill in skills:
             lines.append(f"  {skill.name} — {skill.description}")
             if skill.package_id:
                 version, scope = (

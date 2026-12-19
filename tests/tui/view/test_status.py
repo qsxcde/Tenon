@@ -274,7 +274,7 @@ def test_status_shows_package_and_bootstrap_metadata():
 def test_status_shows_mcp_diagnostics():
     """/status → MCP 装配诊断可见(mcp-client:加载结果可见可断言)。"""
     app, backend, _ = _make_skills_app([], [])
-    app._mcp_diagnostics = ["start_failed: MCP server 'bad' 启动失败: x"]
+    app._state.mcp_diagnostics = ["start_failed: MCP server 'bad' 启动失败: x"]
     backend.submit("/status")
     text = _rendered_text(app, backend)
     assert "MCP:" in text

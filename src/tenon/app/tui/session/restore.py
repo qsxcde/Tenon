@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
@@ -11,7 +12,7 @@ from tenon.app.session_recovery import format_recovery_report
 from tenon.core.context.diagnostics import ContextDiagnostics
 from tenon.core.contracts.events import AgentEvent, EventType
 
-from ..commands.host import TuiAppHost
+from ..app_state import TuiAppState
 from ..state.model import TuiModel
 
 
@@ -30,59 +31,81 @@ class RestoreCost:
         )
 
 
-class SessionRestoreMixin(TuiAppHost):
-    @staticmethod
-    def _restore_cost(history: list[Any]) -> RestoreCost:
-        text_chars = 0
-        tool_output_bytes = 0
-        for message in history:
-            content = str(getattr(message, "content", "") or "")
-            text_chars += len(content)
-            if str(getattr(message, "role", "")) == "tool":
-                tool_output_bytes += len(content.encode("utf-8"))
-        return RestoreCost(len(history), text_chars, tool_output_bytes)
+def compute_restore_cost(history: list[Any]) -> RestoreCost:
+    """估算会话历史恢复开销，以决定是否切到后台线程物化。"""
+    text_chars = 0
+    tool_output_bytes = 0
+    for message in history:
+        content = str(getattr(message, "content", "") or "")
+        text_chars += len(content)
+        if str(getattr(message, "role", "")) == "tool":
+            tool_output_bytes += len(content.encode("utf-8"))
+    return RestoreCost(len(history), text_chars, tool_output_bytes)
 
-    def _hydrate_current_session(self) -> None:
-        self._refresh_skills()
-        session = self._manager.current
+
+class SessionRestorer:
+    """负责当前会话快照恢复、技能刷新与上下文状态同步。"""
+
+    def __init__(
+        self,
+        state: TuiAppState,
+        *,
+        track_task: Callable[[asyncio.Task[Any]], asyncio.Task[Any]],
+        schedule_render: Callable[[], None],
+    ) -> None:
+        self._state = state
+        self._track_task = track_task
+        self._schedule_render = schedule_render
+
+    @staticmethod
+    def restore_cost(history: list[Any]) -> RestoreCost:
+        return compute_restore_cost(history)
+
+    def hydrate_current_session(self) -> None:
+        state = self._state
+        self.refresh_skills()
+        session = state.manager.current
         if session is None:
-            self.model.hydrate_history([])
-            self._sync_context_status()
+            state.model.hydrate_history([])
+            self.sync_context_status()
             return
         session_id = getattr(session, "session_id", None)
-        self.model.apply(AgentEvent(EventType.RESTORE_STARTED, metadata={"session_id": session_id}))
+        state.model.apply(
+            AgentEvent(EventType.RESTORE_STARTED, metadata={"session_id": session_id})
+        )
         history = list(getattr(session, "history", []) or [])
         summary = getattr(session, "summary", None)
         subagent_records = list(getattr(session, "subagent_records", []) or [])
         try:
             loop = asyncio.get_running_loop()
         except RuntimeError:
-            self.model.hydrate_history(
+            state.model.hydrate_history(
                 history,
                 summary=summary,
                 subagent_records=subagent_records,
             )
         else:
-            if self._restore_cost(history).requires_background:
-                if self._restore_task is not None and not self._restore_task.done():
-                    self._restore_task.cancel()
-                self._restore_task = self._track_task(
-                    loop.create_task(self._restore_large_session(session))
+            if compute_restore_cost(history).requires_background:
+                if state.restore_task is not None and not state.restore_task.done():
+                    state.restore_task.cancel()
+                state.restore_task = self._track_task(
+                    loop.create_task(self.restore_large_session(session))
                 )
-                self._sync_context_status()
+                self.sync_context_status()
                 return
-            self.model.hydrate_history(
+            state.model.hydrate_history(
                 history,
                 summary=summary,
                 subagent_records=subagent_records,
             )
-        self._sync_context_status()
-        self._show_recovery_report(session, include_healthy=False)
-        self.model.apply(
+        self.sync_context_status()
+        self.show_recovery_report(session, include_healthy=False)
+        state.model.apply(
             AgentEvent(EventType.RESTORE_FINISHED, metadata={"session_id": session_id})
         )
 
-    async def _restore_large_session(self, session: Any) -> None:
+    async def restore_large_session(self, session: Any) -> None:
+        state = self._state
         target_id = getattr(session, "session_id", None)
 
         def load_snapshot() -> tuple[list[Any], str | None, list[Any]]:
@@ -105,11 +128,11 @@ class SessionRestoreMixin(TuiAppHost):
             return
         except Exception as exc:
             if (
-                self._manager.current is session
+                state.manager.current is session
                 and getattr(session, "session_id", None) == target_id
             ):
                 message = report_unexpected_error("恢复会话", exc)
-                self.model.apply(
+                state.model.apply(
                     AgentEvent(
                         EventType.RESTORE_FINISHED,
                         metadata={
@@ -120,22 +143,22 @@ class SessionRestoreMixin(TuiAppHost):
                         },
                     )
                 )
-                self.model.append_info(message)
+                state.model.append_info(message)
                 self._schedule_render()
             return
         if (
-            self._manager.current is not session
+            state.manager.current is not session
             or getattr(session, "session_id", None) != target_id
         ):
             return
-        self.model.adopt_restored_projection(restored)
-        self.model.status.subagent_counts = dict(restored.status.subagent_counts)
-        self.model.running = restored.running
-        self.model.activity_visible = restored.activity_visible
-        self.model.activity_frame = restored.activity_frame
-        self._sync_context_status()
-        self._show_recovery_report(session, include_healthy=False)
-        self.model.apply(
+        state.model.adopt_restored_projection(restored)
+        state.model.status.subagent_counts = dict(restored.status.subagent_counts)
+        state.model.running = restored.running
+        state.model.activity_visible = restored.activity_visible
+        state.model.activity_frame = restored.activity_frame
+        self.sync_context_status()
+        self.show_recovery_report(session, include_healthy=False)
+        state.model.apply(
             AgentEvent(
                 EventType.RESTORE_FINISHED,
                 metadata={"session_id": target_id, "message_count": len(snapshot[0])},
@@ -143,39 +166,41 @@ class SessionRestoreMixin(TuiAppHost):
         )
         self._schedule_render()
 
-    def _show_recovery_report(self, session: Any, *, include_healthy: bool) -> None:
+    def show_recovery_report(self, session: Any, *, include_healthy: bool) -> None:
         report = getattr(session, "recovery_report", None)
         if report is None:
             return
         message = format_recovery_report(report, include_healthy=include_healthy)
         if message:
-            self.model.append_info(message)
+            self._state.model.append_info(message)
 
-    def _refresh_skills(self) -> None:
-        if self._refresh_skills_callback is None:
+    def refresh_skills(self) -> None:
+        state = self._state
+        if state.refresh_skills_callback is None:
             return
         try:
-            skills, diagnostics = self._refresh_skills_callback()
+            skills, diagnostics = state.refresh_skills_callback()
         except OSError as exc:
-            self._skill_diagnostics = [f"skill_reload_failed: {exc}"]
+            state.skill_diagnostics = [f"skill_reload_failed: {exc}"]
             return
-        self._skills = list(skills)
-        self._skill_diagnostics = list(diagnostics)
-        self._skills_by_name = {skill.name: skill for skill in self._skills}
+        state.skills = list(skills)
+        state.skill_diagnostics = list(diagnostics)
+        state.skills_by_name = {skill.name: skill for skill in state.skills}
 
-    def _sync_context_status(self) -> None:
-        session = self._manager.current
+    def sync_context_status(self) -> None:
+        state = self._state
+        session = state.manager.current
         if session is None:
-            self.model.status.context_tokens = None
-            self.model.status.context_window = None
-            self.model.set_context_status(None, None)
-            self.model.set_context_diagnostics(ContextDiagnostics.empty())
+            state.model.status.context_tokens = None
+            state.model.status.context_window = None
+            state.model.set_context_status(None, None)
+            state.model.set_context_diagnostics(ContextDiagnostics.empty())
             return
         tokens = getattr(session, "context_tokens", None)
         window = getattr(session, "context_window", None)
-        self.model.status.context_tokens = tokens
-        self.model.status.context_window = window
-        self.model.set_context_status(tokens, window)
+        state.model.status.context_tokens = tokens
+        state.model.status.context_window = window
+        state.model.set_context_status(tokens, window)
         diagnostics = getattr(session, "context_diagnostics", None)
         if isinstance(diagnostics, ContextDiagnostics):
-            self.model.set_context_diagnostics(diagnostics)
+            state.model.set_context_diagnostics(diagnostics)
