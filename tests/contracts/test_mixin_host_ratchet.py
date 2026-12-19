@@ -42,10 +42,8 @@ ALLOWED_HOST_FILES: frozenset[str] = frozenset(
         "app/tui/commands/host.py",
         "app/tui/state/host.py",
         "app/tui/state/transcript_host.py",
-        "session/manager/host.py",
         "session/persistence/jsonl/host.py",
         "session/persistence/memory_host.py",
-        "session/runtime/host.py",
     }
 )
 
@@ -72,9 +70,6 @@ ALLOWED_HORIZONTAL_BASES: frozenset[tuple[str, str]] = frozenset(
         ("app/tui/state/model_tools.py", "ToolEventMixin"),
         ("app/tui/state/transcript_layout.py", "TranscriptLayoutMixin"),
         ("app/tui/state/transcript_progressive.py", "ProgressiveTranscriptMixin"),
-        ("session/manager/archive.py", "SessionManagerArchiveOperations"),
-        ("session/manager/operations.py", "SessionManagerOperations"),
-        ("session/manager/registry.py", "SessionManagerRegistry"),
         ("session/persistence/jsonl/forking.py", "JsonlForkingMixin"),
         ("session/persistence/jsonl/indexing.py", "JsonlIndexingMixin"),
         ("session/persistence/jsonl/reading.py", "JsonlReadingMixin"),
@@ -82,8 +77,6 @@ ALLOWED_HORIZONTAL_BASES: frozenset[tuple[str, str]] = frozenset(
         ("session/persistence/jsonl/writing.py", "JsonlWritingMixin"),
         ("session/persistence/memory_metadata.py", "MemoryMetadataMixin"),
         ("session/persistence/memory_recovery.py", "MemoryRecoveryMixin"),
-        ("session/runtime/event_lifecycle.py", "RuntimeEventMixin"),
-        ("session/runtime/execution.py", "SessionExecutionMixin"),
     }
 )
 

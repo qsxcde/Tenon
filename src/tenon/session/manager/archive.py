@@ -1,13 +1,16 @@
-"""Archive and deletion operations for resident session management."""
+"""Archive and deletion service for resident session management."""
 
 from __future__ import annotations
 
-from tenon.session.manager.host import SessionManagerHost
+from tenon.session.manager.state import SessionManagerState
 from tenon.session.persistence.models import SessionStore
 
 
-class SessionManagerArchiveOperations(SessionManagerHost):
+class SessionManagerArchiveService:
     """Validate and apply reversible archive or protected deletion actions."""
+
+    def __init__(self, state: SessionManagerState) -> None:
+        self._state = state
 
     def archive(self, session_id: str) -> str:
         return self.archive_many([session_id])[session_id]
@@ -63,14 +66,14 @@ class SessionManagerArchiveOperations(SessionManagerHost):
                 result[session_id] = f"failed: {exc}"
                 continue
             result[session_id] = "deleted"
-            self._sessions.pop(session_id, None)
-            self._session_access.pop(session_id, None)
+            self._state.sessions.pop(session_id, None)
+            self._state.session_access.pop(session_id, None)
         return result
 
     def _require_store(self) -> SessionStore:
-        if self._store is None:
+        if self._state.store is None:
             raise ValueError("会话整理需要持久化会话")
-        return self._store
+        return self._state.store
 
     @staticmethod
     def _normalize_session_ids(session_ids: list[str]) -> list[str]:
@@ -98,11 +101,11 @@ class SessionManagerArchiveOperations(SessionManagerHost):
             ref = store.get(session_id)
             if ref is None:
                 raise ValueError(f"会话不存在: {session_id}")
-            session = self._sessions.get(session_id)
-            if protect_delete and session_id == self._current_id:
+            session = self._state.sessions.get(session_id)
+            if protect_delete and session_id == self._state.current_id:
                 raise ValueError(f"不能删除当前会话: {session_id}")
             if protect_delete and session is not None and session.is_running:
                 raise ValueError(f"不能删除运行中的会话: {session_id}")
 
 
-__all__ = ["SessionManagerArchiveOperations"]
+__all__ = ["SessionManagerArchiveService"]
