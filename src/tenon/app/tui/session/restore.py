@@ -128,13 +128,7 @@ class SessionRestoreMixin(TuiAppHost):
             or getattr(session, "session_id", None) != target_id
         ):
             return
-        self.model.transcript = restored.transcript
-        self.model._assistant = restored._assistant
-        self.model._pending_tools = restored._pending_tools
-        self.model._pending_tools_by_id = restored._pending_tools_by_id
-        self.model._tool_blocks_by_id = restored._tool_blocks_by_id
-        self.model._subagent_blocks_by_id = restored._subagent_blocks_by_id
-        self.model._subagent_evicted_ids = restored._subagent_evicted_ids
+        self.model.adopt_restored_projection(restored)
         self.model.status.subagent_counts = dict(restored.status.subagent_counts)
         self.model.running = restored.running
         self.model.activity_visible = restored.activity_visible

@@ -40,8 +40,6 @@ AGGREGATE_CLASSES: frozenset[tuple[str, str]] = frozenset(
 ALLOWED_HOST_FILES: frozenset[str] = frozenset(
     {
         "app/tui/commands/host.py",
-        "app/tui/state/host.py",
-        "app/tui/state/transcript_host.py",
     }
 )
 
@@ -62,12 +60,6 @@ ALLOWED_HORIZONTAL_BASES: frozenset[tuple[str, str]] = frozenset(
         ("app/tui/session/conversation.py", "TuiConversationCoordinator"),
         ("app/tui/session/coordinator.py", "TuiSessionCoordinator"),
         ("app/tui/session/restore.py", "SessionRestoreMixin"),
-        ("app/tui/state/model_events.py", "ModelEventMixin"),
-        ("app/tui/state/model_history.py", "ModelHistoryMixin"),
-        ("app/tui/state/model_subagents.py", "SubagentEventMixin"),
-        ("app/tui/state/model_tools.py", "ToolEventMixin"),
-        ("app/tui/state/transcript_layout.py", "TranscriptLayoutMixin"),
-        ("app/tui/state/transcript_progressive.py", "ProgressiveTranscriptMixin"),
     }
 )
 
