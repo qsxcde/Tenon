@@ -1,16 +1,17 @@
-"""Read-side operations for the JSONL file store."""
+"""Read-side collaborator for the JSONL file store."""
 
 from __future__ import annotations
 
 import json
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
 
 from tenon.core.contracts.messages import Message
 from tenon.session.persistence.codec import _dict_to_message, _validate_header
-from tenon.session.persistence.jsonl.host import JsonlStoreHost
-from tenon.session.persistence.models import CompactionState
+from tenon.session.persistence.jsonl.context import JsonlStorageContext
+from tenon.session.persistence.jsonl.indexing import JsonlIndexer, ScanResult
+from tenon.session.persistence.models import CompactionState, UsageStats
 from tenon.session.persistence.subagent_records import (
     SubagentRunRecord,
     fold_records,
@@ -18,12 +19,23 @@ from tenon.session.persistence.subagent_records import (
 )
 
 
-class JsonlReadingMixin(JsonlStoreHost):
-    """Stream messages and derived state from a JSONL session file."""
+class JsonlReader:
+    """Stream messages, usage, and derived state from a JSONL session file."""
 
-    def _iter_entries(self, path: Path) -> Iterator[dict[str, Any]]:
+    def __init__(
+        self,
+        ctx: JsonlStorageContext,
+        indexer: JsonlIndexer,
+        *,
+        iter_entries: Callable[[Path], Iterator[dict[str, Any]]],
+    ) -> None:
+        self._ctx = ctx
+        self._indexer = indexer
+        self._iter_entries_hook = iter_entries
+
+    def iter_entries(self, path: Path) -> Iterator[dict[str, Any]]:
         header_seen = False
-        with self._lock_for(path), path.open("r", encoding="utf-8") as stream:
+        with self._ctx.lock_for(path), path.open("r", encoding="utf-8") as stream:
             for line in stream:
                 line = line.strip()
                 if not line:
@@ -42,11 +54,11 @@ class JsonlReadingMixin(JsonlStoreHost):
             raise ValueError(f"会话文件缺少 header: {path}")
 
     def load_messages(self, session_id: str) -> list[Message]:
-        path = self._path(session_id)
+        path = self._ctx.path(session_id)
         if not path.exists():
             raise ValueError(f"会话不存在: {session_id}")
         messages: list[Message] = []
-        for entry in self._iter_entries(path):
+        for entry in self._iter_entries_hook(path):
             if entry.get("type") != "message":
                 continue
             try:
@@ -57,11 +69,11 @@ class JsonlReadingMixin(JsonlStoreHost):
 
     def load_subagent_records(self, session_id: str) -> list[SubagentRunRecord]:
         """Load and fold valid parent-owned records, ignoring local corruption."""
-        path = self._path(session_id)
+        path = self._ctx.path(session_id)
         if not path.exists():
             raise ValueError(f"会话不存在: {session_id}")
         records: list[SubagentRunRecord] = []
-        for entry in self._iter_entries(path):
+        for entry in self._iter_entries_hook(path):
             if entry.get("type") != "subagent":
                 continue
             try:
@@ -71,7 +83,7 @@ class JsonlReadingMixin(JsonlStoreHost):
         return fold_records(records)
 
     def load_context(self, session_id: str) -> CompactionState:
-        path = self._path(session_id)
+        path = self._ctx.path(session_id)
         if not path.exists():
             raise ValueError(f"会话不存在: {session_id}")
         latest = self._latest_compaction(path)
@@ -92,9 +104,34 @@ class JsonlReadingMixin(JsonlStoreHost):
             messages=kept,
         )
 
+    def get_meta(self, session_id: str, key: str) -> Any | None:
+        path = self._ctx.path(session_id)
+        if not path.exists():
+            raise ValueError(f"会话不存在: {session_id}")
+        found = None
+        for entry in self._iter_entries_hook(path):
+            if entry.get("type") == "meta" and entry.get("key") == key:
+                found = entry.get("value")
+        return found
+
+    def load_usage(self, session_id: str) -> UsageStats:
+        path = self._ctx.path(session_id)
+        if not path.exists():
+            raise ValueError(f"会话不存在: {session_id}")
+        index = self._indexer.index_for_read(path)
+        if index is not None:
+            try:
+                usage = index["usage"]
+                return UsageStats(
+                    **{key: int(usage.get(key, 0) or 0) for key in UsageStats.__dataclass_fields__}
+                )
+            except (AttributeError, TypeError, ValueError):
+                pass
+        return _sum_usage(self._iter_entries_hook(path))
+
     def _latest_compaction(self, path: Path) -> dict[str, Any] | None:
         latest = None
-        for entry in self._iter_entries(path):
+        for entry in self._iter_entries_hook(path):
             if entry.get("type") == "compaction" and _valid_compaction(entry):
                 latest = entry
         return latest
@@ -106,7 +143,7 @@ class JsonlReadingMixin(JsonlStoreHost):
     ) -> tuple[list[Message], bool]:
         messages: list[Message] = []
         cut_found = False
-        for entry in self._iter_entries(path):
+        for entry in self._iter_entries_hook(path):
             if entry.get("type") != "message":
                 continue
             if not cut_found and entry.get("id") == first_kept_entry_id:
@@ -118,15 +155,11 @@ class JsonlReadingMixin(JsonlStoreHost):
                     continue
         return messages, cut_found
 
-    def _scan(self, path: Path) -> tuple[dict[str, Any], str, str, str, str, str, bool]:
+    def scan(self, path: Path) -> ScanResult:
         header: dict[str, Any] | None = None
-        first_user = ""
-        last_name = ""
-        model = ""
-        effort = ""
-        last_activity_at = ""
+        first_user = last_name = model = effort = last_activity_at = ""
         archived = False
-        for entry in self._iter_entries(path):
+        for entry in self._iter_entries_hook(path):
             if header is None:
                 header = entry
                 model = entry.get("model", "") or ""
@@ -151,7 +184,18 @@ class JsonlReadingMixin(JsonlStoreHost):
         return header, first_user, last_name, model, effort, last_activity_at, archived
 
 
-__all__ = ["JsonlReadingMixin"]
+def _sum_usage(entries: Iterator[dict[str, Any]]) -> UsageStats:
+    total = UsageStats()
+    for entry in entries:
+        if entry.get("type") != "usage":
+            continue
+        total = UsageStats(
+            input_tokens=total.input_tokens + int(entry.get("input", 0) or 0),
+            output_tokens=total.output_tokens + int(entry.get("output", 0) or 0),
+            reasoning_tokens=total.reasoning_tokens + int(entry.get("reasoning", 0) or 0),
+            cached_tokens=total.cached_tokens + int(entry.get("cached", 0) or 0),
+        )
+    return total
 
 
 def _valid_compaction(entry: dict[str, Any]) -> bool:
@@ -161,3 +205,6 @@ def _valid_compaction(entry: dict[str, Any]) -> bool:
         and isinstance(entry.get("summary"), str)
         and isinstance(entry.get("details"), dict)
     )
+
+
+__all__ = ["JsonlReader"]

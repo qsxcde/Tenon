@@ -42,8 +42,6 @@ ALLOWED_HOST_FILES: frozenset[str] = frozenset(
         "app/tui/commands/host.py",
         "app/tui/state/host.py",
         "app/tui/state/transcript_host.py",
-        "session/persistence/jsonl/host.py",
-        "session/persistence/memory_host.py",
     }
 )
 
@@ -70,13 +68,6 @@ ALLOWED_HORIZONTAL_BASES: frozenset[tuple[str, str]] = frozenset(
         ("app/tui/state/model_tools.py", "ToolEventMixin"),
         ("app/tui/state/transcript_layout.py", "TranscriptLayoutMixin"),
         ("app/tui/state/transcript_progressive.py", "ProgressiveTranscriptMixin"),
-        ("session/persistence/jsonl/forking.py", "JsonlForkingMixin"),
-        ("session/persistence/jsonl/indexing.py", "JsonlIndexingMixin"),
-        ("session/persistence/jsonl/reading.py", "JsonlReadingMixin"),
-        ("session/persistence/jsonl/recovery.py", "JsonlRecoveryMixin"),
-        ("session/persistence/jsonl/writing.py", "JsonlWritingMixin"),
-        ("session/persistence/memory_metadata.py", "MemoryMetadataMixin"),
-        ("session/persistence/memory_recovery.py", "MemoryRecoveryMixin"),
     }
 )
 

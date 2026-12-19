@@ -1,13 +1,15 @@
-"""Recovery inspection for JSONL session files."""
+"""Recovery inspection collaborator for JSONL session files."""
 
 from __future__ import annotations
 
 import json
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from tenon.session.persistence.jsonl.host import JsonlStoreHost
+from tenon.session.persistence.jsonl.context import JsonlStorageContext
+from tenon.session.persistence.jsonl.indexing import JsonlIndexer
 from tenon.session.persistence.jsonl.recovery_diagnostics import (
     diagnostic as _diagnostic,
 )
@@ -54,14 +56,25 @@ class _EntryScan:
     latest_cut: str | None = None
 
 
-class JsonlRecoveryMixin(JsonlStoreHost):
+class JsonlRecoveryInspector:
     """Inspect a JSONL source without rewriting its authoritative history."""
+
+    def __init__(
+        self,
+        ctx: JsonlStorageContext,
+        indexer: JsonlIndexer,
+        *,
+        read_valid_index: Callable[[Path], dict[str, Any] | None],
+    ) -> None:
+        self._ctx = ctx
+        self._indexer = indexer
+        self._read_valid_index_hook = read_valid_index
 
     def recovery_report(self, session_id: str) -> SessionRecoveryReport:
         invalid = _invalid_session_id(session_id)
         if invalid is not None:
             return _unavailable(session_id, invalid)
-        path = self._path(session_id)
+        path = self._ctx.path(session_id)
         if not path.exists() or path.is_symlink():
             return _unavailable(
                 session_id,
@@ -120,7 +133,7 @@ class JsonlRecoveryMixin(JsonlStoreHost):
         message_ids: set[str] = set()
         latest_cut: str | None = None
         header_seen, header_error = False, None
-        with self._lock_for(path), path.open("r", encoding="utf-8") as stream:
+        with self._ctx.lock_for(path), path.open("r", encoding="utf-8") as stream:
             for line_number, raw_line in enumerate(stream, start=1):
                 line = raw_line.strip()
                 if not line:
@@ -173,7 +186,7 @@ class JsonlRecoveryMixin(JsonlStoreHost):
         )
 
     def _index_diagnostics(self, path: Path) -> list[RecoveryDiagnostic]:
-        index_path = self._index_path(path)
+        index_path = self._indexer.index_path(path)
         if not index_path.exists():
             return [
                 _diagnostic(
@@ -185,7 +198,7 @@ class JsonlRecoveryMixin(JsonlStoreHost):
             ]
         try:
             data = json.loads(index_path.read_text(encoding="utf-8"))
-            expected = self._source_fingerprint(path)
+            expected = self._indexer.source_fingerprint(path)
             if not isinstance(data, dict):
                 return [
                     _diagnostic(
@@ -198,7 +211,7 @@ class JsonlRecoveryMixin(JsonlStoreHost):
             if data.get("source") != expected:
                 code = "index_stale"
                 impact = "索引已过期，将从 JSONL 重建"
-            elif self._read_valid_index(path) is None:
+            elif self._read_valid_index_hook(path) is None:
                 code = "index_corrupt"
                 impact = "索引不可用，将从 JSONL 重建"
             else:
@@ -265,4 +278,4 @@ def _scan_entry(
     return _EntryScan()
 
 
-__all__ = ["JsonlRecoveryMixin"]
+__all__ = ["JsonlRecoveryInspector"]
