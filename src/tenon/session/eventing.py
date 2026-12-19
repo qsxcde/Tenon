@@ -39,6 +39,16 @@ def bind_lifecycle_hooks(
     return replace(config, lifecycle_hooks=lifecycle_hooks)
 
 
+def resolve_lifecycle_hooks(
+    explicit: tuple[LifecycleHook, ...] | None,
+    config: Any,
+) -> tuple[LifecycleHook, ...]:
+    """Return explicit session hooks when set, otherwise those configured on the loop."""
+    if explicit is not None:
+        return explicit
+    return tuple(getattr(config, "lifecycle_hooks", ()))
+
+
 class SessionEventDispatcher:
     """Normalize session events, notify observers/hooks, and publish to the bus."""
 
@@ -202,4 +212,4 @@ class SessionEventDispatcher:
             await asyncio.gather(*tasks, return_exceptions=True)
 
 
-__all__ = ["SessionEventDispatcher", "bind_lifecycle_hooks"]
+__all__ = ["SessionEventDispatcher", "bind_lifecycle_hooks", "resolve_lifecycle_hooks"]

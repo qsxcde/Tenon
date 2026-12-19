@@ -61,7 +61,7 @@ async def test_concurrent_session_close_waits_for_one_shared_close():
         await release.wait()
 
     sess = _session(FakeClient(response="x"))
-    sess._runtime_closer = close_runtime
+    sess._close_controller._runtime_closer = close_runtime
     first = asyncio.create_task(sess.close())
     await started.wait()
     second = asyncio.create_task(sess.close())
