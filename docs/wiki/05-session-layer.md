@@ -12,14 +12,12 @@
 
 | 路径 | 职责 |
 | --- | --- |
-| `session.py` | `AgentSession` 门面（mixin 组合） |
-| `lifecycle.py` | `SessionLifecycleMixin`：retry/abort/close/steer/respond_approval/replace_config/run_sync |
+| `session.py` | `AgentSession` 薄门面（显式组合） |
+| `lifecycle.py` | `SessionCloseController` / `build_session_parts` / `retry_last_failure` / 同步适配器 |
 | `run_coordinator.py` | `SessionRunCoordinator`：单次 run 的启动/提交/回滚/收尾 |
-| `eventing.py` | `SessionEventMixin`：事件归一化、lifecycle hook 分发 |
-| `session_persistence.py` | `SessionPersistence`：加载与成功 turn 提交 |
-| `persistence_control.py` | `SessionPersistenceMixin`：parent 链、`ensure_persisted` |
-| `compaction_runtime.py`（+ `compaction_runtime_budget.py` / `compaction_runtime_events.py`） | `SessionCompactionMixin`：压缩触发与事件 |
-| `subagent.py` | `SessionSubagentMixin`：`subagent_records` |
+| `eventing.py` | `SessionEventDispatcher` / `bind_lifecycle_hooks` / `resolve_lifecycle_hooks`：事件归一化与 hook 分发 |
+| `session_persistence.py` | `SessionPersistence`：加载、parent 链、延迟建档与成功 turn 提交 |
+| `compaction_runtime.py`（+ `compaction_runtime_budget.py` / `compaction_runtime_events.py`） | `SessionCompactionController` / `SessionCompactionBudget` / 纯事件与内部事件路由函数 |
 | `constants.py` / `contracts.py` | `SUMMARY_PREFIX` / `SUMMARY_ID_PREFIX="summary-"` / `DEFAULT_CONTEXT_WINDOW=128_000` / `COMPACTION_RESERVE_TOKENS=16_384`；`SessionCloser` 协议 |
 | `manager/manager.py` | `SessionManager` 顶层门面 |
 | `manager/operations.py` | 创建/切换/继续最近/重命名/分叉/配置替换/关闭 |
@@ -47,13 +45,12 @@
 ## 3. AgentSession：单个对话的门面
 
 ```python
-class AgentSession(SessionEventMixin, SessionLifecycleMixin, SessionCompactionMixin,
-                   SessionPersistenceMixin, SessionSubagentMixin): ...
+class AgentSession: ...
 ```
 
 构造（`session.py`）关键参数：`config: AgentLoopConfig`、`bus: EventBus`、`store`、`session_id`（缺省 uuid4）、`recursion_limit`、`tool_timeout`、`confirmation_timeout`、`previous_session_id`、`summarizer`、`context_window`、`compact_budget`、`compaction_policy`、`defer_persistence`、`persistence_options`、`runtime_closer`、`transform_context`、`policy`、`lifecycle_hooks`。构造末尾 `_persistence.load()` 恢复历史并订阅事件总线。
 
-内部状态：`_history`、`_summary` / `_summary_entry_id` / `_prev_details`、`_last_input_tokens`、`_budget_state`、压缩指纹与门闩、`_runtime`（`SessionRuntime`）、`_run_coordinator`、`_closed` / `_close_task`。
+内部状态：`_history`、`_summary` / `_summary_entry_id` / `_prev_details`、`_last_input_tokens`、`_budget_state`、`_event_dispatcher`（`SessionEventDispatcher`）、`_runtime`（`SessionRuntime`）、`_compaction`（`SessionCompactionController`）、`_close_controller`（`SessionCloseController`）、`_run_coordinator`。
 
 ### 公共 API
 
@@ -81,9 +78,9 @@ class AgentSession(SessionEventMixin, SessionLifecycleMixin, SessionCompactionMi
 | --- | --- |
 | `_start` | 重置预算状态；`_runtime.start_run()` 生成 run_id、phase=STARTING；emit `session_started`（payload=text，metadata 含 phase / previous_session_id）；构造 history 副本，若有摘要则头部注入 `Message(role="user", content=SUMMARY_PREFIX+summary, id="summary-"+entry_id, parent_id=entry_id)`；返回 `before_ids` |
 | `_run_body` | `SessionExecutionMixin.execute`：排空注入队列 → 构造 Agent（绑 run_id、注入 policy 适配的 `before_tool_call`）→ `await agent.prompt(text)` |
-| `_commit`（仅成功） | `begin_finalization()` 关闭输入窗口；过滤 `summary-` 前缀消息；`_link_persistence_parents` 重连 `parent_id`；`drain_subagent_records`；`commit_turn_async(new_messages, turn_usage, context_tokens)`；成功后 `self._history = kept_history` |
-| `_maybe_auto_compact` | commit 后按阈值触发（可能抛 `PersistenceUncertainError` / 取消） |
-| `_finish`（finally） | `finish_run(outcome)`；必要时补发 `turn_end`（metadata 含 terminal_phase / run_outcome / commit_status / post_commit_status / side_effect_state / cleanup_* / error_code）；`drain_subagent_records`；`_drain_lifecycle_hooks` |
+| `_commit`（仅成功） | `begin_finalization()` 关闭输入窗口；过滤 `summary-` 前缀消息；`_persistence.link_parents` 重连 `parent_id`；`drain_subagent_records`；`commit_turn_async(new_messages, turn_usage, context_tokens)`；成功后 `self._history = kept_history` |
+| `_maybe_auto_compact` | commit 后委托 `_compaction.maybe_auto_compact()` 按阈值触发（可能抛 `PersistenceUncertainError` / 取消） |
+| `_finish`（finally） | `finish_run(outcome)`；必要时补发 `turn_end`（metadata 含 terminal_phase / run_outcome / commit_status / post_commit_status / side_effect_state / cleanup_* / error_code）；`drain_subagent_records`；`_event_dispatcher.drain_lifecycle_hooks` |
 
 ### 回滚与提交状态
 
@@ -220,7 +217,7 @@ class AgentSession(SessionEventMixin, SessionLifecycleMixin, SessionCompactionMi
 ## 11. 事件总线（`events/bus.py`）
 
 - `EventBus.subscribe(fn) -> unsubscribe`；`emit(event)` 同步按注册顺序扇出；单订阅者异常记录到 `emit_errors` 并继续；`clear()` / `__len__`。
-- `SessionEventMixin._emit` 为事件补 `session_id` / `run_id` / `sequence`，先转 `SubagentRecordCoordinator.observe`，再通知 lifecycle hooks，最后 `bus.emit`。
-- Hook：同步直调、awaitable 用 `ensure_future` 跟踪；失败进 `_lifecycle_hook_diagnostics`。
+- `SessionEventDispatcher.emit` 为事件补 `session_id` / `run_id` / `sequence`，先转 `SubagentRecordCoordinator.observe`，再通知 lifecycle hooks，最后 `bus.emit`。
+- Hook：同步直调、awaitable 用 `ensure_future` 跟踪；失败记录在分发器内部的 `_lifecycle_hook_diagnostics`，由 `AgentSession.lifecycle_hook_diagnostics` 汇总暴露。
 
 上一章：[core 层](04-core-layer.md) · 下一章：[ai 层](06-ai-layer.md)。

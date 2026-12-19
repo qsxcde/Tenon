@@ -190,7 +190,7 @@ session.run(text)
 | --- | --- | --- |
 | `abort()` | 中断当前 run | `SessionRuntime.abort()`：emit `cancelling`、取消确认等待、`task.cancel()` |
 | `steer(text)` | 运行中注入消息 | Agent 运行时直接 `agent.steer`（在下一次模型请求前插入）；否则入 `inject_queue` |
-| `followup(text)` | 结束后续跑一轮 | `SessionLifecycleMixin.followup` → `run(text)` |
+| `followup(text)` | 结束后续跑一轮 | `AgentSession.followup` → `run(text)` |
 | `respond_approval(request_id, approved)` | 响应确认请求 | `ConfirmationCoordinator.respond`；超时抛 `ConfirmationTimeoutError(approval_timeout)` |
 | `retry()` | 仅重试可重试失败 | 需 `last_failure["retryable"]`；emit `retry_started` |
 

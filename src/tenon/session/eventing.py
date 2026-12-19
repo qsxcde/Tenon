@@ -1,14 +1,16 @@
-"""Event correlation helpers for the session facade."""
+"""Event correlation and lifecycle hook dispatch collaborator for sessions."""
 
 from __future__ import annotations
 
 import asyncio
 import inspect
-from dataclasses import replace
+from collections.abc import Callable
+from dataclasses import is_dataclass, replace
 from typing import Any
 
 from tenon.core.contracts.events import AgentEvent
 from tenon.core.contracts.hooks import (
+    HookDiagnostic,
     HookFailureStage,
     HookPhase,
     HookScope,
@@ -18,22 +20,77 @@ from tenon.core.contracts.hooks import (
     make_hook_diagnostic,
     session_event_phase,
 )
-from tenon.session.host import AgentSessionHost
+from tenon.session.events.bus import EventBus
 
 
-class SessionEventMixin(AgentSessionHost):
-    """Add session/run correlation before publishing an event."""
+def bind_lifecycle_hooks(
+    config: Any,
+    lifecycle_hooks: tuple[LifecycleHook, ...] | None,
+) -> Any:
+    """Attach explicit lifecycle hooks to a materialized loop config copy."""
+    if lifecycle_hooks is None:
+        return config
+    if not is_dataclass(config):
+        # Lazy 配置代理：访问 model 触发惰性物化后再取真实配置。
+        _ = config.model
+        config = getattr(config, "_real", None)
+    if config is None:  # pragma: no cover - defensive lazy-config guard
+        raise TypeError("lifecycle hooks require a materialized AgentLoopConfig")
+    return replace(config, lifecycle_hooks=lifecycle_hooks)
 
-    def _on_run_event(self, event: AgentEvent, run_id: str) -> None:
-        self._emit(event, run_id)
 
-    def _emit(self, event: AgentEvent, run_id: str | None) -> None:
+def resolve_lifecycle_hooks(
+    explicit: tuple[LifecycleHook, ...] | None,
+    config: Any,
+) -> tuple[LifecycleHook, ...]:
+    """Return explicit session hooks when set, otherwise those configured on the loop."""
+    if explicit is not None:
+        return explicit
+    return tuple(getattr(config, "lifecycle_hooks", ()))
+
+
+class SessionEventDispatcher:
+    """Normalize session events, notify observers/hooks, and publish to the bus."""
+
+    def __init__(
+        self,
+        *,
+        session_id: str,
+        bus: EventBus,
+        next_sequence: Callable[[], int],
+        get_hooks: Callable[[], tuple[LifecycleHook, ...]],
+        observe_subagent_event: Callable[[AgentEvent, str | None], None] | None = None,
+        record_subagent_diagnostic: Callable[[str], None] | None = None,
+    ) -> None:
+        self._session_id = session_id
+        self._bus = bus
+        self._next_sequence = next_sequence
+        self._get_hooks = get_hooks
+        self._observe_subagent_event = observe_subagent_event
+        self._record_subagent_diagnostic = record_subagent_diagnostic
+        self._lifecycle_hook_tasks: set[asyncio.Task[Any]] = set()
+        self._lifecycle_hook_diagnostics: list[HookDiagnostic] = []
+
+    @property
+    def hook_diagnostics(self) -> list[HookDiagnostic]:
+        """Return a snapshot of lifecycle hook failures observed by this dispatcher."""
+        return list(self._lifecycle_hook_diagnostics)
+
+    @property
+    def has_pending_hook_tasks(self) -> bool:
+        """Return whether any async lifecycle hook task is still active."""
+        return bool(self._lifecycle_hook_tasks)
+
+    def on_run_event(self, event: AgentEvent, run_id: str) -> None:
+        self.emit(event, run_id)
+
+    def emit(self, event: AgentEvent, run_id: str | None) -> None:
         metadata = dict(event.metadata or {})
         metadata.setdefault("session_id", self._session_id)
         if run_id is not None:
             metadata.setdefault("run_id", run_id)
             if "sequence" not in metadata:
-                metadata["sequence"] = self._runtime.state.next_sequence()
+                metadata["sequence"] = self._next_sequence()
         normalized = replace(
             event,
             metadata=metadata,
@@ -62,14 +119,12 @@ class SessionEventMixin(AgentSessionHost):
                 else metadata.get("queue_position")
             ),
         )
-        observer = getattr(self._persistence, "observe_subagent_event", None)
-        if callable(observer):
+        if self._observe_subagent_event is not None:
             try:
-                observer(normalized, run_id)
+                self._observe_subagent_event(normalized, run_id)
             except Exception as exc:  # noqa: BLE001 - persistence is observer-only
-                diagnostics = getattr(self._persistence, "record_subagent_diagnostic", None)
-                if callable(diagnostics):
-                    diagnostics(f"事件观察失败: {exc}")
+                if self._record_subagent_diagnostic is not None:
+                    self._record_subagent_diagnostic(f"事件观察失败: {exc}")
         self._notify_lifecycle_hooks(normalized)
         self._bus.emit(normalized)
 
@@ -85,10 +140,7 @@ class SessionEventMixin(AgentSessionHost):
                 phase=session_event_phase(event),
             )
             return
-        hooks = self._lifecycle_hooks
-        if hooks is None:
-            hooks = tuple(getattr(self._config, "lifecycle_hooks", ()))
-        for hook in hooks:
+        for hook in self._get_hooks():
             try:
                 result = hook(lifecycle)
             except Exception as exc:  # noqa: BLE001 - isolated observer
@@ -149,7 +201,7 @@ class SessionEventMixin(AgentSessionHost):
             )
         )
 
-    async def _drain_lifecycle_hooks(self) -> None:
+    async def drain_lifecycle_hooks(self) -> None:
         tasks = tuple(self._lifecycle_hook_tasks)
         current = asyncio.current_task()
         if current is not None and current.cancelling():
@@ -160,4 +212,4 @@ class SessionEventMixin(AgentSessionHost):
             await asyncio.gather(*tasks, return_exceptions=True)
 
 
-__all__ = ["SessionEventMixin"]
+__all__ = ["SessionEventDispatcher", "bind_lifecycle_hooks", "resolve_lifecycle_hooks"]

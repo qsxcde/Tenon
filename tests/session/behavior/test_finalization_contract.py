@@ -197,7 +197,7 @@ async def test_compaction_failure_keeps_committed_turn_and_does_not_duplicate_us
     for prompt in (_long("q1"), _long("q2"), _long("q3")):
         await session.run(prompt)
     before_usage = store.load_usage(session.session_id)
-    session._summarizer = _FailingSummarizer()
+    session._compaction._summarizer = _FailingSummarizer()
     seen: list = []
     session.subscribe(seen.append)
 
@@ -237,7 +237,7 @@ async def test_cancellation_during_post_commit_compaction_preserves_turn():
     for prompt in (_long("q1"), _long("q2"), _long("q3")):
         await session.run(prompt)
     summarizer = _SlowSummarizer()
-    session._summarizer = summarizer
+    session._compaction._summarizer = summarizer
 
     task = asyncio.create_task(session.run(_long("q4")))
     await asyncio.wait_for(summarizer.started.wait(), timeout=1)
@@ -262,7 +262,7 @@ async def test_cancellation_during_post_commit_compaction_preserves_turn():
         },
         {"content": "q5 done"},
     ]
-    session._should_auto_compact = lambda: False
+    session._compaction.should_auto_compact = lambda: False
     await session.run(_long("q5"))
     assert not any(
         message.get("content") == "stale during finalization"
@@ -293,9 +293,9 @@ async def test_repeated_auto_compaction_failure_enters_cooldown():
     assert session.last_outcome is not None
     assert session.last_outcome.post_commit_status == "compaction_failed"
 
-    await session._maybe_auto_compact()
+    await session._compaction.maybe_auto_compact()
 
-    assert session._last_compaction_failure_fingerprint is not None
+    assert session._compaction.last_failure_fingerprint is not None
     assert any(
         event.type == EventType.COMPACTION_FINISHED
         and event.metadata.get("reason_code") == "cooldown"
