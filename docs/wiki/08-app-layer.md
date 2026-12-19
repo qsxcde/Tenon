@@ -131,8 +131,8 @@
 | 模块 | 关键内容 |
 | --- | --- |
 | `modes.py` | `TaskMode`（StrEnum，含 `AUTO` 与显式模式）、`parse_mode_input`（`ModeInput`/`ModeParseError`）、`mode_policy(base, mode)` 包装策略；`is_mutating_command` 判定变更类命令 |
-| `supervisor.py` | `TaskSupervisor`（`TaskLifecycleMixin`）：`TaskPhase`/`TaskEvent`/`TaskResult` 的阶段推进 |
-| `lifecycle.py` | 任务生命周期 mixin |
+| `supervisor.py` | `TaskSupervisor`（组合 `TaskLifecycleRunner`）：`TaskPhase`/`TaskEvent`/`TaskResult` 的阶段推进 |
+| `lifecycle.py` | `TaskLifecycleRunner`：任务生命周期执行协作者 |
 | `results.py` | 任务结果模型 |
 | `verification/` | 验证循环：`models.py`（约束模型）、`runner.py`（执行验证）、`workspace.py`（工作区快照/比对） |
 
