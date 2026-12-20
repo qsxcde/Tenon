@@ -59,6 +59,7 @@ openspec validate --specs                                # 验证 OpenSpec 规�
 - `tools/` 负责工具适配，不把工具细节泄漏到核心领域层。`tools/` 不得 import `core/`（由 `tests/test_decoupling.py` 强制），需要 core 契约的桥接只发生在 `app/composition/*`。
 - `common/` 是与具体层无关的纯标准库工具叶子层，准入条件是「被 ≥2 层使用、零状态」；各业务层都可依赖它，它不得反向依赖任何业务层。`tests/test_decoupling.py` 与 `tests/contracts/test_common_leaf.py` 强制该边界，新增模块须先登记。
 - Subagent 的领域规则（预算与硬上限、深度与配额、准入顺序、终态归因、委派槽位仲裁）位于 `core/subagent/`；子 Session 创建、事件发布与资源收尾等装配留在 `app/composition/subagent/`。应用层通过 `default_run_policy()` 读取这些默认值（包括深度上限与每父运行配额），不得自行写死常量或在 `delegate` 工具里另存一份会漂移的副本；配额计数与准入校验的时机虽在 `delegate` 工具边界执行，但取值必须来自 `core/subagent`。`tests/contracts/test_subagent_policy_ownership.py` 强制这一归属。
+- 禁止新建 `*Mixin` 类与 `host.py` / `*_host.py` 桩类（包括任何传递继承 `*Host` 桩类的基类）；多职责聚合应采用显式组合与共享状态容器，而非多重继承。`tests/contracts/test_mixin_host_ratchet.py` 以零容忍白名单强制这一约束。
 - 配置、领域逻辑、外部适配和展示逻辑必须保持分离；跨层依赖只能沿既定方向流动。
 - 外部依赖应通过接口、协议或工厂注入；核心代码不得为了测试直接绑定真实网络、用户目录或外部进程。
 

@@ -25,7 +25,7 @@ def test_skills_package_subcommand_is_forwarded_to_composition_root():
         return "已安装 Package demo"
 
     app = TuiApp(manager, backend, package_action=package_action)
-    app._cmd_skills(Command("skills", ("install", "./demo"), "install ./demo"))
+    app._commands.cmd_skills(Command("skills", ("install", "./demo"), "install ./demo"))
 
     assert calls == [("install", ("./demo",))]
     assert "已安装 Package demo" in "\n".join(app.model.transcript.all_lines(120))
@@ -41,10 +41,10 @@ async def test_package_action_runs_off_the_tui_event_loop():
         return "安装完成"
 
     app = TuiApp(FakeManager(), StubBackend(), package_action=package_action)
-    app._cmd_skills(Command("skills", ("install", "./demo"), "install ./demo"))
+    app._commands.cmd_skills(Command("skills", ("install", "./demo"), "install ./demo"))
 
     assert await asyncio.to_thread(started.wait, 1)
-    task = app._package_task
+    task = app._state.package_task
     assert task is not None and not task.done()
     release.set()
     await task
@@ -159,8 +159,8 @@ def test_input_changed_shows_command_suggestions():
     """/ + 前缀 → 浮层展示模糊匹配的命令建议。"""
     app, backend, _ = _make_app()
     backend.input_changed("/st")
-    assert app._suggestions  # 命中 status/sessions 等
-    assert app._suggestions[0] == "status"  # 精确前缀优先
+    assert app._state.suggestions  # 命中 status/sessions 等
+    assert app._state.suggestions[0] == "status"  # 精确前缀优先
     # 浮层渲染为样式标签行
     lines = backend.suggestion_lines[-1]
     assert lines and "/status" in lines[0][1].text
@@ -170,7 +170,7 @@ def test_input_changed_plain_text_hides_suggestions():
     """普通文本输入 → 无建议、浮层隐藏。"""
     app, backend, _ = _make_app()
     backend.input_changed("你好")
-    assert app._suggestions == []
+    assert app._state.suggestions == []
     assert backend.suggestion_lines[-1] == []
 
 
@@ -178,17 +178,17 @@ def test_suggestion_navigate_cycles_and_confirm_fills():
     """↑/↓ 循环选择,确认后填入输入框并收起浮层。"""
     app, backend, _ = _make_app()
     backend.input_changed("/s")
-    total = len(app._suggestions)
+    total = len(app._state.suggestions)
     backend.suggestion_nav(1)
-    assert app._suggestion_index == 1
+    assert app._state.suggestion_index == 1
     backend.suggestion_nav(-1)
-    assert app._suggestion_index == 0
+    assert app._state.suggestion_index == 0
     backend.suggestion_nav(-1)  # 循环到头
-    assert app._suggestion_index == total - 1
-    selected = app._suggestions[total - 1]
+    assert app._state.suggestion_index == total - 1
+    selected = app._state.suggestions[total - 1]
     backend.suggestion_confirm()
     assert backend.input_texts[-1] == f"/{selected}"
-    assert app._suggestions == []
+    assert app._state.suggestions == []
     assert backend.suggestion_lines[-1] == []
 
 
@@ -197,13 +197,13 @@ def test_provider_selector_candidates_injected():
     app, backend, _ = _make_app()
     app._candidates = {"provider": ["deepseek", "openai", "qwen"], "model": {}, "effort": []}
     backend.input_changed("/provider deep")
-    names = list(app._suggestions)
+    names = list(app._state.suggestions)
     assert names == ["deepseek"]
     backend.input_changed("/provider o")
-    assert app._suggestions[0] == "openai"
+    assert app._state.suggestions[0] == "openai"
     # 非选择器命令不触发候选
     backend.input_changed("/clear x")
-    assert app._suggestions == []
+    assert app._state.suggestions == []
 
 
 def test_suggestion_window_fixed_height_and_scrolls():
@@ -221,9 +221,9 @@ def test_suggestion_window_fixed_height_and_scrolls():
 
     names = list(default_registry())
     assert len(names) > _SUGGESTION_WINDOW  # 前提:候选多于窗口
-    app._suggestions = list(names)
-    app._suggestion_index = 0
-    app._suggestion_kind = "command"
+    app._state.suggestions = list(names)
+    app._state.suggestion_index = 0
+    app._state.suggestion_kind = "command"
     app._render_suggestions()
     rendered = backend.suggestion_lines[-1]
     assert len(rendered) == _SUGGESTION_WINDOW  # 固定窗口高,非 14 行全量
@@ -239,7 +239,7 @@ def test_suggestion_window_fixed_height_and_scrolls():
     assert names[0] not in first_text  # 窗口已滚动,首行不是首候选
 
     # 末条:窗口底部对齐,末候选高亮可见(不被顶出窗口)。
-    app._suggestion_index = len(names) - 1
+    app._state.suggestion_index = len(names) - 1
     app._render_suggestions()
     rendered = backend.suggestion_lines[-1]
     last_text = "".join(span.text for span in rendered[-1])
@@ -298,7 +298,7 @@ def test_bare_model_command_opens_inline_strip_scoped_to_provider():
     backend.submit("/model")
     assert backend.input_texts[-1] == "/model "
     backend.input_changed("/model ")  # textual 异步变更通知
-    assert app._suggestions == ["m-a", "m-b"]  # 仅 p-a 的模型,不含 p-b 的 m-x
+    assert app._state.suggestions == ["m-a", "m-b"]  # 仅 p-a 的模型,不含 p-b 的 m-x
     rows = _strip_rows(backend)
     assert any("✓" in r and "m-a" in r for r in rows)
     assert rows[0].startswith("› ")
@@ -309,14 +309,14 @@ def test_inline_picker_filter_and_navigate_cycles():
     app, backend, _ = _make_picker_app()
     backend.submit("/effort")
     backend.input_changed("/effort ")
-    assert app._suggestions == ["low", "medium", "high"]
+    assert app._state.suggestions == ["low", "medium", "high"]
     backend.suggestion_nav(1)
-    assert app._suggestion_index == 1
+    assert app._state.suggestion_index == 1
     backend.suggestion_nav(-2)  # 1 - 2 → 循环到尾
-    assert app._suggestion_index == 2
+    assert app._state.suggestion_index == 2
     backend.input_changed("/effort med")
-    assert app._suggestions == ["medium"]
-    assert app._suggestion_index == 0
+    assert app._state.suggestions == ["medium"]
+    assert app._state.suggestion_index == 0
 
 
 def test_inline_picker_confirm_applies_and_closes():
@@ -353,7 +353,7 @@ def test_inline_picker_provider_confirm_updates_provider():
     backend.suggestion_nav(1)
     backend.suggestion_confirm()
     assert calls == [("p-b", None, None)]
-    assert app._provider == "p-b"
+    assert app._state.provider == "p-b"
     backend.input_changed("")  # 清空输入引发的异步通知(消费抑制位)
     backend.submit("/provider")  # 重开:✓ 移到 p-b
     backend.input_changed("/provider ")
@@ -362,21 +362,21 @@ def test_inline_picker_provider_confirm_updates_provider():
     backend.input_changed("")  # 收起浮层(Esc 语义等价,直接走值语境取消)
     backend.submit("/model")  # 模型候选跟随新 provider
     backend.input_changed("/model ")
-    assert app._suggestions == ["m-x"]
+    assert app._state.suggestions == ["m-x"]
 
 
 def test_suggestion_confirm_opens_inline_picker_for_picker_command():
     """命令建议确认:picker 命令(/mod → model)进入内联选择,条目含描述列。"""
     app, backend, _ = _make_picker_app()
     backend.input_changed("/mod")
-    assert app._suggestions[0] == "model"  # 精确前缀优先(mcp 等模糊命中在后)
+    assert app._state.suggestions[0] == "model"  # 精确前缀优先(mcp 等模糊命中在后)
     row = "".join(s.text for s in backend.suggestion_lines[-1][0])
     assert "/model" in row and "—" in row
     backend.suggestion_confirm()
     assert backend.input_texts[-1] == "/model "
     backend.input_changed("/model ")  # 异步通知弹值候选浮层
-    assert app._suggestion_kind == "value"
-    assert app._suggestions == ["m-a", "m-b"]
+    assert app._state.suggestion_kind == "value"
+    assert app._state.suggestions == ["m-a", "m-b"]
 
 
 def test_suggestion_confirm_non_picker_still_fills_input():
@@ -393,14 +393,14 @@ def test_login_without_args_opens_picker():
     backend.submit("/login")
     assert backend.input_texts[-1] == "/login "
     backend.input_changed("/login ")
-    assert app._suggestions == ["deepseek", "glm", "fake"]
+    assert app._state.suggestions == ["deepseek", "glm", "fake"]
 
 
 def test_login_with_provider_enters_mask_mode():
     """带参 /login deepseek → 掩码输入态:提示文案 + 掩码开启。"""
     app, backend, _ = _make_login_app()
     backend.submit("/login deepseek")
-    assert app._login_pending == "deepseek"
+    assert app._state.login_pending == "deepseek"
     assert backend.mask_calls == [True]
     assert backend.placeholders[-1] == "输入 DEEPSEEK_API_KEY,Enter 保存 / Esc 取消"
 
@@ -409,7 +409,7 @@ def test_login_fake_skips_input():
     """/login fake → 提示无需密钥,不进入掩码输入态。"""
     app, backend, _ = _make_login_app()
     backend.submit("/login fake")
-    assert app._login_pending is None
+    assert app._state.login_pending is None
     assert backend.mask_calls == []
 
 
@@ -417,7 +417,7 @@ def test_login_unknown_provider_rejected():
     """/login <未知> → 就地提示,不进入输入态。"""
     app, backend, _ = _make_login_app()
     backend.submit("/login nosuch")
-    assert app._login_pending is None
+    assert app._state.login_pending is None
     assert backend.mask_calls == []
 
 
@@ -427,7 +427,7 @@ def test_login_picker_value_confirm_enters_mask():
     backend.submit("/login")
     backend.input_changed("/login ")
     backend.suggestion_confirm()  # 首项 deepseek
-    assert app._login_pending == "deepseek"
+    assert app._state.login_pending == "deepseek"
     assert backend.mask_calls == [True]
 
 
@@ -446,7 +446,7 @@ def test_login_empty_key_stays_in_input():
     app, backend, saved = _make_login_app()
     backend.submit("/login deepseek")
     backend.submit("")
-    assert app._login_pending == "deepseek"  # 仍在登录态
+    assert app._state.login_pending == "deepseek"  # 仍在登录态
     assert backend.mask_calls == [True]  # 掩码未解除
     assert saved == []
 
@@ -456,7 +456,7 @@ def test_login_esc_cancels_without_saving():
     app, backend, saved = _make_login_app()
     backend.submit("/login deepseek")
     backend.interrupt()
-    assert app._login_pending is None
+    assert app._state.login_pending is None
     assert backend.mask_calls == [True, False]
     assert saved == []
 
@@ -467,9 +467,9 @@ def test_login_save_success_switches_provider():
     backend.submit("/login deepseek")
     backend.submit("sk-secret-1")
     assert saved == [("deepseek", "sk-secret-1")]
-    assert app._login_pending is None
+    assert app._state.login_pending is None
     assert backend.mask_calls == [True, False]
-    assert app._provider == "deepseek"
+    assert app._state.provider == "deepseek"
     assert app.model.status.model == "deepseek-v4-flash"
     assert "deepseek" in app._configured_providers
     assert "glm" not in app._configured_providers
@@ -484,7 +484,7 @@ def test_login_save_value_error_feedback():
     app, backend, saved = _make_login_app(save_fn=boom)
     backend.submit("/login deepseek")
     backend.submit("sk-x")
-    assert app._login_pending is None
+    assert app._state.login_pending is None
     assert backend.mask_calls == [True, False]
     assert saved == [("deepseek", "sk-x")]  # 回调确被调用
 
@@ -498,7 +498,7 @@ def test_login_save_os_error_feedback():
     app, backend, _ = _make_login_app(save_fn=boom)
     backend.submit("/login deepseek")
     backend.submit("sk-x")
-    assert app._login_pending is None
+    assert app._state.login_pending is None
     assert backend.mask_calls == [True, False]
 
 
@@ -507,7 +507,7 @@ def test_login_disables_suggestions():
     app, backend, _ = _make_login_app()
     backend.submit("/login deepseek")
     backend.input_changed("/pro")
-    assert app._suggestions == []
+    assert app._state.suggestions == []
     assert backend.suggestion_lines[-1] == []
 
 
@@ -576,9 +576,9 @@ def test_skills_suggestion_candidates():
     """/skills ␣ → 技能名模糊候选(输入框补全)。"""
     app, backend, _ = _make_skills_app(_sample_skills())
     backend.input_changed("/skills f")
-    assert app._suggestions == ["fmt"]
+    assert app._state.suggestions == ["fmt"]
     backend.input_changed("/skills ")
-    assert set(app._suggestions) == {"fmt", "brainstorming"}
+    assert set(app._state.suggestions) == {"fmt", "brainstorming"}
 
 
 async def test_skills_suggestion_confirm_fills_command():
@@ -587,7 +587,7 @@ async def test_skills_suggestion_confirm_fills_command():
     backend.input_changed("/skills br")
     backend.suggestion_confirm()
     assert backend.input_texts[-1] == "/skills brainstorming"
-    assert app._suggestions == []
+    assert app._state.suggestions == []
 
     # 再次提交 → 执行手动加载
     async def _run() -> None:
@@ -607,7 +607,7 @@ def test_mcp_command_groups_tools_by_server():
         SimpleNamespace(name="mcp__github__push"),
         SimpleNamespace(name="mcp__db__query"),
     ]
-    app._mcp_diagnostics = ["start_failed: MCP server 'bad' 启动失败: x"]
+    app._state.mcp_diagnostics = ["start_failed: MCP server 'bad' 启动失败: x"]
     backend.submit("/mcp")
     text = _rendered_text(app, backend)
     assert "MCP server:" in text

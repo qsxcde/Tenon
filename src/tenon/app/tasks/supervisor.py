@@ -9,7 +9,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from .lifecycle import TaskLifecycleMixin
+from .lifecycle import TaskLifecycleRunner
 from .modes import TaskMode, mode_policy
 from .results import TaskEvent, TaskPhase, TaskResult
 from .verification.models import (
@@ -24,7 +24,7 @@ from .verification.workspace import VerificationCommandResolver, WorkspaceInspec
 __all__ = ["TaskPhase", "TaskEvent", "TaskResult", "TaskSupervisor"]
 
 
-class TaskSupervisor(TaskLifecycleMixin):
+class TaskSupervisor:
     """将 AgentSession 回合、工作区检测和验证修复串成一个任务。"""
 
     def __init__(
@@ -55,6 +55,44 @@ class TaskSupervisor(TaskLifecycleMixin):
         self._cancelled = False
         self._active_task: asyncio.Task[Any] | None = None
         self._child_task: asyncio.Task[Any] | None = None
+        self._lifecycle = TaskLifecycleRunner(
+            session=self.session,
+            inspector=self.inspector,
+            resolver=self.resolver,
+            verify_command=self.verify_command,
+            configured_command=self.configured_command,
+            max_repairs=self.max_repairs,
+            emit=self._emit,
+            terminal=self._terminal,
+            capture_baseline=lambda mode: self._capture_baseline(mode),
+            run_agent=lambda text, mode: self._run_agent(text, mode),
+            verify=lambda command, source, attempt: self._verify(command, source, attempt),
+            fingerprint=self._fingerprint,
+            repair_prompt=self._repair_prompt,
+            is_cancelled=lambda: self._cancelled,
+            set_cancelled=self._set_cancelled,
+            set_active_task=self._set_active_task,
+            clear_child_task=self._clear_child_task,
+        )
+
+    def _set_cancelled(self, value: bool) -> None:
+        self._cancelled = value
+
+    def _set_active_task(self, task: asyncio.Task[Any] | None) -> None:
+        self._active_task = task
+
+    def _clear_child_task(self) -> None:
+        self._child_task = None
+
+    async def run(
+        self,
+        text: str,
+        *,
+        mode: TaskMode = TaskMode.AUTO,
+        verify_command: str | None = None,
+    ) -> TaskResult:
+        """运行单个 Agent 回合、工作区变更检测与有界验证修复。"""
+        return await self._lifecycle.run(text, mode=mode, verify_command=verify_command)
 
     @property
     def active(self) -> bool:

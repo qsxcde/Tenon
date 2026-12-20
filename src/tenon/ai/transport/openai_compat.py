@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import copy
+from collections.abc import AsyncIterator
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -20,6 +21,7 @@ from tenon.ai.errors import classify_provider_error
 from tenon.ai.model.types import (
     ChatMessage,
     ChatResponse,
+    StreamEvent,
     ToolCall,
     ToolDefinition,
 )
@@ -28,7 +30,7 @@ from tenon.ai.transport.retry import (
     retry_delay,
     validate_max_retries,
 )
-from tenon.ai.transport.streaming import OpenAICompatStreamingMixin
+from tenon.ai.transport.streaming import generate_streaming, stream_attempt, stream_sse
 
 
 #: 工具定义 → OpenAI function calling schema。
@@ -36,7 +38,7 @@ def _tool_schema(tool: ToolDefinition) -> dict[str, Any]:
     return tool.to_api_dict()
 
 
-class OpenAICompatClient(OpenAICompatStreamingMixin):
+class OpenAICompatClient:
     """OpenAI 兼容协议的模型客户端(deepseek / openai / ollama 等)。
 
     - 直接构造 ``/chat/completions`` 请求体,``reasoning_effort`` 原样上传;
@@ -187,7 +189,7 @@ class OpenAICompatClient(OpenAICompatStreamingMixin):
     ) -> ChatResponse:
         """非流式:一次请求拿完整响应(含指数退避重试);stream=True 走流式并聚合(M5)。"""
         if stream:
-            return await self._generate_streaming(messages, tools)
+            return await generate_streaming(self.stream, messages, tools, model=self._model)
         body = self._body(messages, stream=False, tools=tools)
 
         client = self._get_client()
@@ -232,3 +234,32 @@ class OpenAICompatClient(OpenAICompatStreamingMixin):
             finish_reason=choice.get("finish_reason"),
             model=self._model,
         )
+
+    async def _stream_attempt(
+        self, body: dict[str, Any], parser: Any
+    ) -> AsyncIterator[StreamEvent]:
+        async for event in stream_attempt(
+            get_client=self._get_client,
+            endpoint=self._endpoint(),
+            headers=self._headers(),
+            body=body,
+            timeout=self._stream_timeout,
+            parser=parser,
+        ):
+            yield event
+
+    async def stream(
+        self,
+        messages: list[ChatMessage],
+        tools: list[ToolDefinition] | None = None,
+    ) -> AsyncIterator[StreamEvent]:
+        """流式读取 SSE 帧，首帧前失败时按策略重试。"""
+        body = self._body(messages, stream=True, tools=tools)
+        async for event in stream_sse(
+            attempt_fn=self._stream_attempt,
+            body=body,
+            max_retries=self._max_retries,
+            provider=self._provider,
+            model=self._model,
+        ):
+            yield event

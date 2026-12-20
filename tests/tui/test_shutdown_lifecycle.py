@@ -1,13 +1,12 @@
-"""TuiShutdownMixin 的退出生命周期单元测试（无 Textual 依赖）。"""
+"""TuiShutdownController 的退出生命周期单元测试（无 Textual 依赖）。"""
 
 from __future__ import annotations
 
 import asyncio
 from typing import Any
 
-import pytest
-
-from tenon.app.tui.lifecycle.shutdown import TuiShutdownMixin
+from tenon.app.tui.app_state import TuiAppState
+from tenon.app.tui.lifecycle.shutdown import TuiShutdownController
 
 
 class _Transcript:
@@ -68,57 +67,55 @@ class _Manager:
         return _close()
 
 
-class _Host(TuiShutdownMixin):
-    def __init__(self, manager: _Manager, *, close_runtime: Any = None) -> None:
-        self._manager = manager
-        self._close_runtime = close_runtime
-        self._unsubscribe = manager.subscribe(self)
-        self._event_buffer = _Buffer()
-        self.model = _Model()
-        self._shutdown_task = None
-        self._background_tasks = set()
-        self._shutdown_started = False
-        self._shutdown_complete = False
-        self._accepting_input = True
-        self._restore_task = None
-        self._conversation_task = None
-        self._session_action_task = None
-        self._package_task = None
-        self._task_supervisor = None
-        self._backend = _Backend()
+class _Harness:
+    def __init__(self, manager: Any, *, close_runtime: Any = None) -> None:
+        self.state = TuiAppState(
+            model=_Model(),  # type: ignore[arg-type]
+            manager=manager,
+            backend=_Backend(),  # type: ignore[arg-type]
+            event_buffer=_Buffer(),  # type: ignore[arg-type]
+            render_coordinator=None,  # type: ignore[arg-type]
+            close_runtime=close_runtime,
+        )
+        self.state.unsubscribe = manager.subscribe(self)
         self.activity_stopped = 0
+        self.controller = TuiShutdownController(
+            self.state,
+            stop_runtime_activity=self._stop_runtime_activity,
+            transcript_width=self._transcript_width,
+        )
 
     def _stop_runtime_activity(self) -> None:
         self.activity_stopped += 1
 
     def _transcript_width(self) -> int:
-        width, _ = self._backend.transcript_size()
+        width, _ = self.state.backend.transcript_size()
         return width
 
 
 async def test_shutdown_cancels_tasks_and_writes_exit_document():
-    host = _Host(_Manager())
+    harness = _Harness(_Manager())
     stuck = asyncio.create_task(asyncio.sleep(30))
-    host._conversation_task = stuck
-    host._track_task(stuck)
+    harness.state.conversation_task = stuck
+    harness.controller.track_task(stuck)
 
-    await host.shutdown()
+    await harness.controller.shutdown()
 
     assert stuck.cancelled()
-    assert host._shutdown_complete is True
-    assert host._accepting_input is False
-    assert host.activity_stopped == 1
-    assert host._event_buffer.flushes == 1
-    assert host._manager.closed == 1
-    assert host._backend.exit_documents == ["exit-doc"]
-    assert host.model.transcript.iter_widths == [90]
+    assert harness.state.shutdown_complete is True
+    assert harness.state.accepting_input is False
+    assert harness.activity_stopped == 1
+    assert harness.state.event_buffer.flushes == 1  # type: ignore[attr-defined]
+    assert harness.state.manager.closed == 1
+    assert harness.state.backend.exit_documents == ["exit-doc"]  # type: ignore[attr-defined]
+    assert harness.state.model.transcript.iter_widths == [90]  # type: ignore[attr-defined]
 
 
 async def test_shutdown_is_idempotent_and_tolerates_unsubscribe_errors():
-    host = _Host(_Manager())
-    await host.shutdown()
-    await host.shutdown()  # 第二次为空操作
-    assert host._manager.closed == 1
+    harness = _Harness(_Manager())
+    await harness.controller.shutdown()
+    await harness.controller.shutdown()  # 第二次为空操作
+    assert harness.state.manager.closed == 1
 
 
 async def test_shutdown_falls_back_to_close_runtime_when_manager_has_no_close():
@@ -130,34 +127,34 @@ async def test_shutdown_falls_back_to_close_runtime_when_manager_has_no_close():
 
     runtime_closed = []
     bare = _Bare()
-    host = _Host(bare, close_runtime=lambda: runtime_closed.append(True))  # type: ignore[arg-type]
-    host._unsubscribe = None
-    await host.shutdown()
+    harness = _Harness(bare, close_runtime=lambda: runtime_closed.append(True))
+    harness.state.unsubscribe = None
+    await harness.controller.shutdown()
     assert runtime_closed == [True]
 
 
 async def test_shutdown_waits_for_sync_manager_close_without_await():
     manager = _Manager(async_close=False)
-    host = _Host(manager)
-    await host.shutdown()
+    harness = _Harness(manager)
+    await harness.controller.shutdown()
     assert manager.closed == 1
 
 
 async def test_track_task_consumes_exception_without_warning():
-    host = _Host(_Manager())
+    harness = _Harness(_Manager())
 
     async def _boom() -> None:
         raise RuntimeError("boom")
 
-    task = host._track_task(asyncio.create_task(_boom()))
+    task = harness.controller.track_task(asyncio.create_task(_boom()))
     await asyncio.sleep(0)  # 让任务完成并触达 done 回调
     await asyncio.sleep(0)
-    assert task not in host._background_tasks  # done callback 已清理
+    assert task not in harness.state.background_tasks  # done callback 已清理
     assert task.done()
 
 
 def test_exit_without_running_loop_uses_asyncio_run(monkeypatch):
-    host = _Host(_Manager())
+    harness = _Harness(_Manager())
     calls: list[bool] = []
 
     def _fake_run(coro: Any) -> None:
@@ -165,23 +162,23 @@ def test_exit_without_running_loop_uses_asyncio_run(monkeypatch):
         coro.close()
 
     monkeypatch.setattr(asyncio, "run", _fake_run)
-    host._exit()
+    harness.controller.exit()
     assert calls == [True]
 
 
 async def test_exit_schedules_shutdown_on_running_loop():
-    host = _Host(_Manager())
-    host._exit()
-    assert host._shutdown_task is not None
-    await host._shutdown_task
-    assert host._shutdown_complete is True
+    harness = _Harness(_Manager())
+    harness.controller.exit()
+    assert harness.state.shutdown_task is not None
+    await harness.state.shutdown_task
+    assert harness.state.shutdown_complete is True
 
 
 async def test_exit_is_noop_after_shutdown_complete():
-    host = _Host(_Manager())
-    host._shutdown_complete = True
-    host._exit()
-    assert host._shutdown_task is None
+    harness = _Harness(_Manager())
+    harness.state.shutdown_complete = True
+    harness.controller.exit()
+    assert harness.state.shutdown_task is None
 
 
 async def test_shutdown_cancels_task_supervisor():
@@ -191,10 +188,10 @@ async def test_shutdown_cancels_task_supervisor():
         def cancel(self) -> None:
             self.cancelled += 1
 
-    host = _Host(_Manager())
-    host._task_supervisor = _Supervisor()
-    await host.shutdown()
-    assert host._task_supervisor.cancelled == 1
+    harness = _Harness(_Manager())
+    harness.state.task_supervisor = _Supervisor()  # type: ignore[assignment]
+    await harness.controller.shutdown()
+    assert harness.state.task_supervisor.cancelled == 1  # type: ignore[union-attr]
 
 
 async def test_shutdown_awaits_async_close_runtime_without_manager_close():
@@ -207,14 +204,14 @@ async def test_shutdown_awaits_async_close_runtime_without_manager_close():
     async def _close_runtime() -> None:
         closed.append(True)
 
-    host = _Host(_Bare(), close_runtime=_close_runtime)  # type: ignore[arg-type]
-    host._unsubscribe = None
-    await host.shutdown()
+    harness = _Harness(_Bare(), close_runtime=_close_runtime)
+    harness.state.unsubscribe = None
+    await harness.controller.shutdown()
     assert closed == [True]
 
 
-async def test_shutdown_times_out_on_task_ignoring_cancellation(monkeypatch):
-    host = _Host(_Manager())
+async def test_shutdown_times_out_on_task_ignoring_cancellation():
+    harness = _Harness(_Manager())
 
     async def _stubborn() -> None:
         try:
@@ -222,7 +219,7 @@ async def test_shutdown_times_out_on_task_ignoring_cancellation(monkeypatch):
         except asyncio.CancelledError:
             await asyncio.sleep(30)  # 拒绝退出
 
-    host._conversation_task = asyncio.create_task(_stubborn())
+    harness.state.conversation_task = asyncio.create_task(_stubborn())
     await asyncio.sleep(0)
-    await host.shutdown()
-    host._conversation_task.cancel()
+    await harness.controller.shutdown()
+    harness.state.conversation_task.cancel()

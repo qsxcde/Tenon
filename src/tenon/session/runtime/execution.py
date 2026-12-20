@@ -1,23 +1,52 @@
-"""Agent execution bridge for the session runtime controller."""
+"""Agent execution bridge collaborator for the session runtime controller."""
 
 from __future__ import annotations
 
 import asyncio
 import uuid
+from collections.abc import Callable
 from dataclasses import fields, replace
 from typing import Any
 
-from tenon.core import AgentContext, ToolDecision
+from tenon.core import Agent, AgentContext, ToolDecision
 from tenon.core.context.contracts import BeforeToolCall, ContextTransformer
 from tenon.core.contracts.events import AgentEvent, EventType
+from tenon.core.contracts.hooks import HookDiagnostic
 from tenon.core.contracts.messages import Message
 from tenon.core.contracts.ports import ApprovalPolicy, ApprovalResult
 from tenon.core.orchestration.config import AgentLoopConfig
-from tenon.session.runtime.host import SessionRuntimeHost
+from tenon.session.runtime.confirmation import ConfirmationCoordinator
+
+AgentFactory = Callable[[AgentContext, AgentLoopConfig, int], Agent]
 
 
-class SessionExecutionMixin(SessionRuntimeHost):
-    """Create and run one core Agent without owning runtime state."""
+class TurnExecutor:
+    """Create and run one core Agent without inheriting runtime state."""
+
+    def __init__(
+        self,
+        *,
+        agent_factory: AgentFactory,
+        session_id: str | None,
+        confirmation_timeout: float | None,
+        confirmation: ConfirmationCoordinator,
+        inject_queue: asyncio.Queue[str],
+        handle_event: Callable[[AgentEvent, str], None],
+        hook_diagnostics: list[HookDiagnostic],
+        get_active_run_id: Callable[[], str | None],
+        set_agent: Callable[[Agent | None], None],
+        set_current_task: Callable[[asyncio.Task[None] | None], None],
+    ) -> None:
+        self._agent_factory = agent_factory
+        self._session_id = session_id
+        self._confirmation_timeout = confirmation_timeout
+        self._confirmation = confirmation
+        self._inject_queue = inject_queue
+        self._handle_event = handle_event
+        self._hook_diagnostics = hook_diagnostics
+        self._get_active_run_id = get_active_run_id
+        self._set_agent = set_agent
+        self._set_current_task = set_current_task
 
     async def execute(
         self,
@@ -30,10 +59,10 @@ class SessionExecutionMixin(SessionRuntimeHost):
         policy: ApprovalPolicy | None = None,
         transform_context: ContextTransformer | None = None,
     ) -> list[Message]:
-        if self.active_run_id is None:
+        run_id = self._get_active_run_id()
+        if run_id is None:
             raise RuntimeError("run must be started before execution")
-        run_id = self.active_run_id
-        self.current_task = asyncio.current_task()
+        self._set_current_task(asyncio.current_task())
         pending_steer = self._take_pending_steer()
         agent_config = self._build_agent_config(
             config,
@@ -43,25 +72,26 @@ class SessionExecutionMixin(SessionRuntimeHost):
             transform_context,
         )
         context = AgentContext(messages=list(history), tools=list(agent_config.tools))
-        self.agent = self._agent_factory(context, agent_config, recursion_limit)
-        set_run_id = getattr(self.agent, "set_run_id", None)
+        agent = self._agent_factory(context, agent_config, recursion_limit)
+        self._set_agent(agent)
+        set_run_id = getattr(agent, "set_run_id", None)
         if callable(set_run_id):
             set_run_id(run_id)
         for steer in pending_steer:
-            self.agent.steer(steer)
-        self.agent.subscribe(lambda event: self._handle_event(event, run_id))
+            agent.steer(steer)
+        agent.subscribe(lambda event: self._handle_event(event, run_id))
         try:
-            return await self.agent.prompt(text)
+            return await agent.prompt(text)
         finally:
-            for diagnostic in getattr(self.agent, "hook_diagnostics", ()):
+            for diagnostic in getattr(agent, "hook_diagnostics", ()):
                 if diagnostic.session_id is None:
                     diagnostic = replace(diagnostic, session_id=self._session_id)
                 self._hook_diagnostics.append(diagnostic)
 
     def _take_pending_steer(self) -> list[str]:
         pending: list[str] = []
-        while not self.inject_queue.empty():
-            pending.append(self.inject_queue.get_nowait())
+        while not self._inject_queue.empty():
+            pending.append(self._inject_queue.get_nowait())
         return pending
 
     def _build_agent_config(
@@ -108,13 +138,11 @@ class SessionExecutionMixin(SessionRuntimeHost):
                 return ToolDecision.allow()
             decision = policy.decide(call.name, call.args)
             if decision.action == "allow":
-                # 越界读等"放行但需提示"的判定必须让模型看到原因,否则
-                # 安全策略的 warning 通道在适配层被静默丢弃。
                 return ToolDecision.allow(decision.reason, warning=decision.warning)
             if decision.action == "deny":
                 return ToolDecision.block(decision.reason)
             request_id = str(uuid.uuid4())
-            self.confirmation.register(request_id, timeout=self._confirmation_timeout)
+            self._confirmation.register(request_id, timeout=self._confirmation_timeout)
             self._handle_event(
                 AgentEvent(
                     EventType.CONFIRMATION_REQUESTED,
@@ -128,15 +156,13 @@ class SessionExecutionMixin(SessionRuntimeHost):
                 ),
                 run_id,
             )
-            approved = await self.confirmation.wait(
+            approved = await self._confirmation.wait(
                 request_id,
                 timeout=self._confirmation_timeout,
             )
-            # 封闭审批结果 + fail-closed 映射:拒绝原因对模型可见;
-            # 超时/取消不在这里截获,保持既有异常语义(confirmation_error / 取消)。
             return ApprovalResult.from_response(approved).to_tool_decision()
 
         return (*extensions, policy_gate)
 
 
-__all__ = ["SessionExecutionMixin"]
+__all__ = ["AgentFactory", "TurnExecutor"]

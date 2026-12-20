@@ -14,7 +14,7 @@ def test_confirmation_event_shows_bar():
     assert "需要确认" in plain
     assert "git push origin main" in plain
     assert "推送远程分支" in plain
-    assert app._pending_confirmation is not None
+    assert app._state.pending_confirmation is not None
 
 
 def test_confirmation_yes_forwards_approval():
@@ -24,7 +24,7 @@ def test_confirmation_yes_forwards_approval():
     backend.confirmation_response(True)
     assert manager.current.approvals == [("cf-r1", True)]
     assert backend.confirmation_lines[-1] == []
-    assert app._pending_confirmation is None
+    assert app._state.pending_confirmation is None
 
 
 def test_confirmation_no_forwards_rejection():
@@ -43,7 +43,7 @@ def test_esc_while_confirmation_aborts_run():
     backend.interrupt()
     assert manager.current.aborted is True
     manager.current._emit(AgentEvent(EventType.RUN_CANCELLED))
-    assert app._pending_confirmation is None
+    assert app._state.pending_confirmation is None
     assert backend.confirmation_lines[-1] == []
 
 
@@ -52,7 +52,7 @@ def test_terminal_event_clears_confirmation_bar():
     app, backend, manager = _make_app()
     manager.current._emit(_confirm_event())
     manager.current._emit(AgentEvent(EventType.TURN_END))
-    assert app._pending_confirmation is None
+    assert app._state.pending_confirmation is None
     assert backend.confirmation_lines[-1] == []
 
 

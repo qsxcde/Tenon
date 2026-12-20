@@ -34,16 +34,16 @@ def test_target_provider_resolves_unique_owner():
     """新模型只属于一个 provider 时自动推断,否则沿用显式值。"""
     assembler = _assembler()
 
-    assert assembler._target_provider("deepseek-v4-pro", None) == "deepseek"
-    assert assembler._target_provider(None, "glm") == "glm"
-    assert assembler._target_provider(None, None) is None
+    assert assembler._config_controller.target_provider("deepseek-v4-pro", None) == "deepseek"
+    assert assembler._config_controller.target_provider(None, "glm") == "glm"
+    assert assembler._config_controller.target_provider(None, None) is None
 
 
 def test_active_selection_returns_provider_and_model():
     """当前选择由 provider 与装配模型解析得出。"""
     assembler = _assembler()
 
-    provider, model_id = assembler._active_selection()
+    provider, model_id = assembler._config_controller.active_selection()
 
     assert provider == "deepseek"
     assert model_id
@@ -114,7 +114,7 @@ async def test_set_context_window_rejects_non_positive():
 async def test_set_context_window_requires_provider(monkeypatch):
     """无法确定 provider 时明确报错,不写无效的 models.json 键。"""
     assembler = _assembler()
-    monkeypatch.setattr(assembler, "_active_selection", lambda: (None, "m-1"))
+    monkeypatch.setattr(assembler._config_controller, "active_selection", lambda: (None, "m-1"))
 
     with pytest.raises(ValueError, match="provider"):
         await assembler.set_context_window(8_000)
@@ -138,13 +138,13 @@ def test_apply_selection_window_writes_override_and_keeps_limit(monkeypatch, tmp
     monkeypatch.setattr(app_config, "CONFIG_MODELS_FILE", models)
     assembler = _assembler(provider="kimi", model="kimi-k3")
 
-    assembler._apply_selection_window("kimi", "kimi-k3:300k")
+    assembler._config_controller.apply_selection_window("kimi", "kimi-k3:300k")
 
     record = json.loads(models.read_text(encoding="utf-8"))["kimi"]["models"][0]
     assert record["id"] == "kimi-k3"
     assert record["contextWindow"] == 307_200
     assert record["maxContextWindow"] == 1_048_576
-    spec = assembler.registry.resolve("kimi-k3", provider="kimi")
+    spec = assembler._config_controller.registry.resolve("kimi-k3", provider="kimi")
     assert spec.context_window == 307_200
     assert spec.max_context_window == 1_048_576
 
@@ -173,7 +173,7 @@ def test_apply_selection_window_rejects_value_above_limit(monkeypatch, tmp_path)
     assembler = _assembler(provider="kimi", model="kimi-k3")
 
     with pytest.raises(ValueError, match="上限 1,048,576"):
-        assembler._apply_selection_window("kimi", "kimi-k3:1200k")
+        assembler._config_controller.apply_selection_window("kimi", "kimi-k3:1200k")
 
     assert not models.exists()
 
@@ -191,7 +191,7 @@ def test_create_child_session_disables_recursive_subagents(monkeypatch):
     monkeypatch.setattr(tui_config, "create_agent_session", fake_create)
     assembler = _assembler()
 
-    result = assembler._create_child_session(SimpleNamespace(profile="explore"))
+    result = assembler._config_controller.create_child_session(SimpleNamespace(profile="explore"))
 
     assert result is sentinel
     assert captured["enable_subagents"] is False
@@ -216,7 +216,7 @@ def test_build_summarizer_wraps_new_client(monkeypatch):
     )
     assembler = _assembler()
 
-    assembler._build_summarizer()
+    assembler._config_controller.build_summarizer()
 
     assert captured["client"] is client
 
@@ -235,7 +235,7 @@ def test_restore_session_config_prefers_unique_catalog_owner(monkeypatch):
     assembler = _assembler(provider="glm")
     ref = SimpleNamespace(model="deepseek-v4-pro", effort="medium")
 
-    result = assembler._restore_session_config(ref)
+    result = assembler._config_controller.restore_session_config(ref)
 
     assert result is sentinel
     assert captured["provider"] == "deepseek"

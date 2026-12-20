@@ -1,12 +1,16 @@
-"""TUI 组合根的模型配置和 SessionManager 生命周期。"""
+"""TUI 组合根的模型配置和 SessionManager 生命周期协作者。"""
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from typing import Any
 
+from tenon.core.context.preflight import ContextPreflightConfig
+from tenon.tools.shared import ToolResourceLimits
+
 from ..model import selection as model_selection
-from ..model.budget import resolve_context_budget_metadata
 from ..model.factory import _resolve_context_window, _resolve_model_effort
+from ..runtime.extensions import RuntimeExtensions
 from ..runtime.factory import (
     _LazyConfig,
     _LazySummarizer,
@@ -17,24 +21,56 @@ from ..runtime.factory import (
 )
 from ..session.factory import create_agent_session, create_session_manager
 from .context_window import write_context_window
-from .host import TuiAssemblerHost
 
 # 热切换等待上限:超过后中止切换并提示,避免被不可取消的工具永久阻塞。
 _HALT_TIMEOUT_SECONDS = 10.0
 
 
-class TuiConfigMixin(TuiAssemblerHost):
-    def _ensure_subagent_runner(self) -> Any:
-        if getattr(self, "subagent_runner", None) is None:
+class TuiConfigController:
+    """持有 TUI 配置装配、模型热切换与 SessionManager 生命周期逻辑。"""
+
+    def __init__(
+        self,
+        *,
+        cfg: Any,
+        registry: Any,
+        store: Any,
+        reasoning_effort: str | None,
+        provider: str | None,
+        model: str | None,
+        uncertain_budget_policy: str,
+        context_preflight: ContextPreflightConfig | None,
+        extensions: RuntimeExtensions | None,
+        resource_limits: ToolResourceLimits | None,
+        mcp_diagnostics: list[str],
+        refresh_skills: Callable[[], tuple[list[Any], list[str]]],
+    ) -> None:
+        self.cfg = cfg
+        self.registry = registry
+        self.store = store
+        self.reasoning_effort = reasoning_effort
+        self.provider = provider
+        self.model = model
+        self.uncertain_budget_policy = uncertain_budget_policy
+        self.context_preflight = context_preflight
+        self.extensions = extensions
+        self.resource_limits = resource_limits
+        self.mcp_diagnostics = mcp_diagnostics
+        self.refresh_skills = refresh_skills
+        self.manager: Any = None
+        self.subagent_runner: Any = None
+
+    def ensure_subagent_runner(self) -> Any:
+        if self.subagent_runner is None:
             from ..subagent.factory import create_subagent_runner
 
             self.subagent_runner = create_subagent_runner(
-                self._create_child_session,
+                self.create_child_session,
                 max_concurrency=getattr(self.cfg, "subagent_max_concurrency", 1),
             )
         return self.subagent_runner
 
-    def _create_child_session(self, request: Any) -> Any:
+    def create_child_session(self, request: Any) -> Any:
         from ..subagent.profiles import allowed_tool_names_for, prompt_for
 
         return create_agent_session(
@@ -54,7 +90,7 @@ class TuiConfigMixin(TuiAssemblerHost):
             system_prompt_suffix=prompt_for(request.profile),
         )
 
-    def _build_summarizer(self) -> Any:
+    def build_summarizer(self) -> Any:
         from ..model.factory import LlmSummarizer
 
         return LlmSummarizer(
@@ -67,50 +103,51 @@ class TuiConfigMixin(TuiAssemblerHost):
             )
         )
 
-    def _build_config(self) -> Any:
+    def _create_config(
+        self,
+        *,
+        provider: str | None,
+        model: str | None,
+        effort: str | None,
+        mcp_diagnostics: list[str] | None = None,
+    ) -> Any:
+        extra: dict[str, Any] = {}
+        if mcp_diagnostics is not None:
+            extra["mcp_diagnostics"] = mcp_diagnostics
         return create_agent_config(
             self.cfg,
             registry=self.registry,
-            reasoning_effort=self.reasoning_effort,
+            reasoning_effort=effort,
+            provider=provider,
+            model=model,
+            approval_mode="interactive",
+            uncertain_budget_policy=self.uncertain_budget_policy,
+            context_preflight=self.context_preflight,
+            extensions=self.extensions,
+            resource_limits=self.resource_limits,
+            subagent_runner=self.ensure_subagent_runner(),
+            **extra,
+        )
+
+    def _build_config(self) -> Any:
+        return self._create_config(
             provider=self.provider,
             model=self.model,
-            approval_mode="interactive",
+            effort=self.reasoning_effort,
             mcp_diagnostics=self.mcp_diagnostics,
-            uncertain_budget_policy=self.uncertain_budget_policy,
-            context_preflight=self.context_preflight,
-            extensions=self.extensions,
-            resource_limits=self.resource_limits,
-            subagent_runner=self._ensure_subagent_runner(),
         )
 
-    def _restore_session_config(self, ref: Any) -> Any:
+    def restore_session_config(self, ref: Any) -> Any:
         """根据持久化会话头重建模型和工具端口。"""
-        provider = self.provider
-        base_model = model_selection.split_model_pattern(ref.model)[0]
-        if self.registry is not None:
-            owners = [
-                candidate
-                for candidate in self.registry.catalog_providers()
-                if base_model in self.registry.available(candidate)
-            ]
-            if len(owners) == 1:
-                provider = owners[0]
-        return create_agent_config(
-            self.cfg,
-            registry=self.registry,
-            reasoning_effort=ref.effort or self.reasoning_effort,
+        provider = self.target_provider(ref.model, None) or self.provider
+        return self._create_config(
             provider=provider,
             model=ref.model,
-            approval_mode="interactive",
+            effort=ref.effort or self.reasoning_effort,
             mcp_diagnostics=self.mcp_diagnostics,
-            uncertain_budget_policy=self.uncertain_budget_policy,
-            context_preflight=self.context_preflight,
-            extensions=self.extensions,
-            resource_limits=self.resource_limits,
-            subagent_runner=self._ensure_subagent_runner(),
         )
 
-    def _build_manager(self) -> Any:
+    def build_manager(self) -> Any:
         self.manager = create_session_manager(
             self.cfg,
             registry=self.registry,
@@ -119,22 +156,22 @@ class TuiConfigMixin(TuiAssemblerHost):
             provider=self.provider,
             model=self.model,
             approval_mode="interactive",
-            summarizer=_LazySummarizer(self._build_summarizer),
+            summarizer=_LazySummarizer(self.build_summarizer),
             config=_LazyConfig(self._build_config),
             context_window=_resolve_context_window(
                 self.registry, self.cfg, self.provider, self.model
             ),
             mcp_diagnostics=self.mcp_diagnostics,
-            session_config_factory=self._restore_session_config,
+            session_config_factory=self.restore_session_config,
             uncertain_budget_policy=self.uncertain_budget_policy,
             context_preflight=self.context_preflight,
             extensions=self.extensions,
             resource_limits=self.resource_limits,
-            subagent_runner=self._ensure_subagent_runner(),
+            subagent_runner=self.ensure_subagent_runner(),
         )
         return self.manager
 
-    def _target_provider(self, new_model: str | None, new_provider: str | None) -> str | None:
+    def target_provider(self, new_model: str | None, new_provider: str | None) -> str | None:
         if new_provider or not new_model or self.registry is None:
             return new_provider
         base = model_selection.split_model_pattern(new_model)[0]
@@ -146,18 +183,10 @@ class TuiConfigMixin(TuiAssemblerHost):
         return owners[0] if len(owners) == 1 else None
 
     def _new_config(self, provider: str | None, model: str | None, effort: str | None) -> Any:
-        return create_agent_config(
-            self.cfg,
-            registry=self.registry,
-            reasoning_effort=effort or self.reasoning_effort,
+        return self._create_config(
             provider=provider or None,
             model=model or None,
-            approval_mode="interactive",
-            uncertain_budget_policy=self.uncertain_budget_policy,
-            context_preflight=self.context_preflight,
-            extensions=self.extensions,
-            resource_limits=self.resource_limits,
-            subagent_runner=self._ensure_subagent_runner(),
+            effort=effort or self.reasoning_effort,
         )
 
     def _resolved_selection(
@@ -174,8 +203,8 @@ class TuiConfigMixin(TuiAssemblerHost):
         """重建模型/工具配置并更新 SessionManager。"""
         if self.manager is None:
             raise RuntimeError("TUI 尚未完成 SessionManager 装配")
-        provider = self._target_provider(new_model, new_provider)
-        self._apply_selection_window(provider, new_model)
+        provider = self.target_provider(new_model, new_provider)
+        self.apply_selection_window(provider, new_model)
         old_config = self.manager._config
         self.manager._halt_current()
         config = self._new_config(provider, new_model, new_effort)
@@ -202,8 +231,8 @@ class TuiConfigMixin(TuiAssemblerHost):
         """等待旧回合和资源所有者结束后重建端口。"""
         if self.manager is None:
             raise RuntimeError("TUI 尚未完成 SessionManager 装配")
-        provider = self._target_provider(new_model, new_provider)
-        self._apply_selection_window(provider, new_model)
+        provider = self.target_provider(new_model, new_provider)
+        self.apply_selection_window(provider, new_model)
         if not await self.manager._halt_current_and_wait(_HALT_TIMEOUT_SECONDS):
             raise ValueError(
                 f"当前运行未在 {_HALT_TIMEOUT_SECONDS:.0f}s 内收尾,已中止切换,请稍后重试"
@@ -224,32 +253,7 @@ class TuiConfigMixin(TuiAssemblerHost):
         self.refresh_skills()
         return model_id, effort
 
-    def save_key(self, provider: str, key: str) -> tuple[str, str]:
-        """写入 provider key 并通过统一热切换链路生效。"""
-        from tenon.app import config as app_config
-
-        app_config.write_env_key(provider, key, app_config.CONFIG_ENV_FILE)
-        return self.rebuild_config(new_provider=provider)
-
-    async def reload_runtime_async(self) -> tuple[str, str]:
-        """重建模型、MCP 与工具运行时(等待旧回合收尾后生效)。"""
-        return await self.rebuild_config_async(None, None, None)
-
-    async def set_context_window(self, tokens: int) -> tuple[int, str]:
-        """把当前模型的上下文窗口写入 models.json 并热切换。
-
-        覆盖记录必须写全已知元数据:``ModelStore`` 按 id 整体替换,只写窗口会让该
-        模型的 ``maxTokens``/``reasoning``/``aliases`` 丢失。
-        """
-        provider, model_id = self._active_selection()
-        if not provider:
-            raise ValueError("无法确定当前 provider,请先用 /provider 选择")
-        self._write_context_window(provider, model_id, tokens)
-        await self.rebuild_config_async(provider, model_id, self.reasoning_effort)
-        budget = resolve_context_budget_metadata(self.registry, self.cfg, provider, model_id)
-        return budget.context_window, budget.window_source
-
-    def _apply_selection_window(self, provider: str | None, new_model: str | None) -> None:
+    def apply_selection_window(self, provider: str | None, new_model: str | None) -> None:
         """切换模型前应用选择串里的 ``:window`` 后缀;非法值在此阶段直接失败。"""
         if not new_model:
             return
@@ -272,10 +276,13 @@ class TuiConfigMixin(TuiAssemblerHost):
             app_config.CONFIG_MODELS_FILE,
         )
 
-    def _active_selection(self) -> tuple[str | None, str]:
+    def active_selection(self) -> tuple[str | None, str]:
         """解析当前生效的 provider 与模型 id(缺省回落到配置默认值)。"""
         provider = self.provider
         model_id, _ = _resolve_model_effort(self.cfg, provider, self.model, self.reasoning_effort)
         if not provider:
-            provider = self._target_provider(model_id, None)
+            provider = self.target_provider(model_id, None)
         return provider, model_id
+
+
+__all__ = ["TuiConfigController"]

@@ -7,7 +7,7 @@
 | 路径 | 职责 |
 | --- | --- |
 | `agent.py` | `Agent`：有状态内存外壳（prompt/continue/abort/steer/follow_up/subscribe） |
-| `observation.py` | `LifecycleHookObservationMixin`：生命周期 Hook 快照分发与诊断隔离 |
+| `observation.py` | `AgentHookObserver`：生命周期 Hook 快照分发与诊断隔离（由 `Agent` 显式组合） |
 | `context/model.py` | `AgentContext`（system_prompt / messages / tools） |
 | `context/budget.py` | 预算输入/快照模型、估算、`govern_tool_messages` |
 | `context/preflight.py` | `ContextPreflightConfig` / `ContextPreflightResult` / `evaluate_context_preflight` |

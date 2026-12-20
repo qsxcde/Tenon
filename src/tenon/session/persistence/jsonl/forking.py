@@ -1,23 +1,38 @@
-"""Fork construction for the JSONL file store."""
+"""Fork construction collaborator for the JSONL file store."""
 
 from __future__ import annotations
 
 import json
 import os
 import threading
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
 
-from tenon.session.persistence.jsonl.host import JsonlStoreHost
+from tenon.session.persistence.jsonl.context import JsonlStorageContext
+from tenon.session.persistence.jsonl.indexing import JsonlIndexer
 from tenon.session.persistence.models import CURRENT_VERSION, SessionRef
 
 
-class JsonlForkingMixin(JsonlStoreHost):
+class JsonlForker:
     """Copy a valid prefix into a new session without modifying the source."""
 
+    def __init__(
+        self,
+        ctx: JsonlStorageContext,
+        indexer: JsonlIndexer,
+        *,
+        iter_entries: Callable[[Path], Iterator[dict[str, Any]]],
+        build_index: Callable[[Path], dict[str, Any]],
+    ) -> None:
+        self._ctx = ctx
+        self._indexer = indexer
+        self._iter_entries_hook = iter_entries
+        self._build_index_hook = build_index
+
     def fork(self, session_id: str, target_message_id: str, new_session_id: str) -> SessionRef:
-        path = self._path(session_id)
-        new_path = self._path(new_session_id)
+        path = self._ctx.path(session_id)
+        new_path = self._ctx.path(new_session_id)
         if not path.exists():
             raise ValueError(f"会话不存在: {session_id}")
         if new_path.exists():
@@ -30,8 +45,8 @@ class JsonlForkingMixin(JsonlStoreHost):
         if not target_is_user:
             raise ValueError(f"分叉点必须是 user 消息: {target_message_id}")
         ref, new_header = self._fork_header(header, session_id, new_session_id)
-        self._directory.mkdir(parents=True, exist_ok=True)
-        self._private_dir()
+        self._ctx.directory.mkdir(parents=True, exist_ok=True)
+        self._ctx.private_dir()
         temp_path = new_path.with_name(
             f".{new_path.name}.{os.getpid()}.{threading.get_ident()}.tmp"
         )
@@ -56,8 +71,8 @@ class JsonlForkingMixin(JsonlStoreHost):
                     copy_all=True,
                     latest_compaction=latest_compaction,
                 )
-            self._chmod_private(temp_path)
-            with self._lock_for(new_path):
+            self._ctx.chmod_private(temp_path)
+            with self._ctx.lock_for(new_path):
                 if new_path.exists():
                     raise ValueError(f"会话已存在: {new_session_id}")
                 os.replace(temp_path, new_path)
@@ -66,8 +81,8 @@ class JsonlForkingMixin(JsonlStoreHost):
                 temp_path.unlink()
             except OSError:
                 pass
-        self._chmod_private(new_path)
-        self._safe_write_index(new_path, self._build_index(new_path))
+        self._ctx.chmod_private(new_path)
+        self._indexer.safe_write_index(new_path, self._build_index_hook(new_path))
         return ref
 
     def _read_fork_source(
@@ -79,7 +94,7 @@ class JsonlForkingMixin(JsonlStoreHost):
         target_found = False
         target_is_user = False
         latest_compaction = None
-        for entry in self._iter_entries(path):
+        for entry in self._iter_entries_hook(path):
             if header is None:
                 header = entry
             elif entry.get("type") == "compaction":
@@ -97,7 +112,7 @@ class JsonlForkingMixin(JsonlStoreHost):
         parent_session: str,
         new_session_id: str,
     ) -> tuple[SessionRef, dict[str, Any]]:
-        created_at = self._now()
+        created_at = self._ctx.now()
         ref = SessionRef(
             id=new_session_id,
             timestamp=created_at,
@@ -137,7 +152,7 @@ class JsonlForkingMixin(JsonlStoreHost):
         last_copied_id: str | None = None
         with destination_path.open("w", encoding="utf-8") as destination:
             destination.write(json.dumps(header, ensure_ascii=False) + "\n")
-            for entry in self._iter_entries(source_path):
+            for entry in self._iter_entries_hook(source_path):
                 if entry.get("type") != "message":
                     continue
                 message_id = entry.get("id")
@@ -158,4 +173,4 @@ class JsonlForkingMixin(JsonlStoreHost):
         return cut_found, last_copied_id
 
 
-__all__ = ["JsonlForkingMixin"]
+__all__ = ["JsonlForker"]

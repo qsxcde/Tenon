@@ -8,7 +8,7 @@
 | --- | --- | --- |
 | `tui/ports/` | `TuiBackend` 协议 + 处理器类型别名 | 禁止 |
 | `tui/adapters/textual/` | 唯一允许 import Textual 的实现：`app.py`（应用）、`backend.py`、`rich.py`、`widgets.py` | 允许 |
-| `tui/application.py` | `TuiApp`：视图逻辑，只依赖端口 | 禁止 |
+| `tui/application.py` | `TuiApp`：薄门面视图壳，只依赖端口与显式协作者（状态见 `app_state.py`，装配见 `wiring.py`） | 禁止 |
 | `tui/main.py` | `run_tui()` 入口 | 仅经由适配器 |
 | `tui/state/` | `TuiModel` / `RuntimeReducer` / `Transcript` 等渲染态 | 禁止 |
 | `tui/presentation/` | 块模型、Markdown 渲染、状态栏、主题、输出浏览 | 禁止 |
@@ -41,7 +41,7 @@
 RuntimeReducer.reduce_runtime_event    ← state/runtime.py（纯归约）
         │
         ▼
-TuiModel（history / tools / subagents / events 各 mixin）
+TuiModel（显式组合 history / tools / subagents / events 协作者）
         │
         ▼
 Transcript（布局 / 渐进物化 / 索引）
@@ -51,8 +51,8 @@ TuiRenderCoordinator（30fps 防抖）→ TuiBackend.render(...) → Textual
 ```
 
 - `state/runtime.py`：`RuntimeReducer` 把运行事件归约为稳定状态（`RunPhase`、工具生命周期 queued → running → terminal 的单向归约、确认状态），`reduce_runtime_event` 是纯函数入口。
-- `state/model.py`：`TuiModel` 由 `ModelHistoryMixin` + `ModelEventMixin` 组合（另见 `model_tools.py`、`model_subagents.py`、`model_history.py`）。
-- `state/transcript.py`：`Transcript` 由 `ProgressiveTranscriptMixin` + `TranscriptLayoutMixin` 组合，配合 `transcript_index*.py` 做视口物化与索引扫描，使长会话渲染不随历史线性增长。
+- `state/model.py`：`TuiModel` 显式组合 `ModelState`、`ToolProjector`、`SubagentProjector`、`ModelEventRouter` 与 `hydrate_history` 纯函数。
+- `state/transcript.py`：`Transcript` 显式组合 `TranscriptState`、`TranscriptLayoutEngine` 与 `render_progressive` 异步函数，配合 `transcript_index*.py` 做视口物化与索引扫描，使长会话渲染不随历史线性增长。
 - `state/tool_lifecycle.py`：与 core/session 的同一生命周期状态机对齐（`TOOL_FINISHED` 定状态、`TOOL_RESULT` 补输出）。
 
 ## 四、渲染协调（tui/rendering）

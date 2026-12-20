@@ -177,7 +177,7 @@ def _make_app() -> tuple[TuiApp, StubBackend, FakeManager]:
 async def _wait_for_conversation(app: TuiApp) -> None:
     """等待异步提交完成，避免测试依赖固定的事件循环轮数。"""
     await asyncio.sleep(0)
-    task = app._conversation_task
+    task = app._state.conversation_task
     if task is not None:
         await task
     await asyncio.sleep(0)

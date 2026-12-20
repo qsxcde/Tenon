@@ -431,9 +431,9 @@ def test_create_tui_app_injects_selector_candidates():
 def test_model_candidates_expose_window_variants_within_model_limit():
     """1M 模型的候选追加 300k/600k/1m;上限不足的模型不出现窗口变体。"""
     from tenon.ai.catalog.registry import ModelRegistry
-    from tenon.app.composition.tui.factory import _resolve_candidates
+    from tenon.app.composition.tui.candidates import resolve_candidates
 
-    models = _resolve_candidates(registry=ModelRegistry())["model"]
+    models = resolve_candidates(registry=ModelRegistry())["model"]
 
     assert "kimi-k3:300k" in models["kimi"]
     assert "kimi-k3:600k" in models["kimi"]

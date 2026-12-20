@@ -1,5 +1,5 @@
-"""TUI 顶层生命周期职责的 mixin 集合。"""
+"""TUI 顶层生命周期控制器导出。"""
 
-from .shutdown import TuiShutdownMixin
+from .shutdown import TuiShutdownController
 
-__all__ = ["TuiShutdownMixin"]
+__all__ = ["TuiShutdownController"]

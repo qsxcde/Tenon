@@ -27,7 +27,7 @@
 | `persistence/records.py` | JSONL 记录 TypedDict 形状 |
 | `persistence/codec.py` | 消息/标题/时间编解码、header 校验 |
 | `persistence/commit.py` | `SessionCommitter`：turn/compaction/subagent 提交适配 |
-| `persistence/jsonl/` | `JsonFileStore` + reading/writing/indexing/recovery/forking mixin |
+| `persistence/jsonl/` | `JsonFileStore` + `context` / `indexing` / `reading` / `writing` / `recovery` / `forking` 显式协作者 |
 | `persistence/memory_store.py` | `MemoryStore`（零文件系统，语义对齐） |
 | `persistence/index.py` / `index_validation.py` | 派生索引结构与校验 |
 | `persistence/locking.py` / `async_boundary.py` | 路径锁（线程 + 进程）与异步持久化边界 |
@@ -36,7 +36,7 @@
 | `navigation/tree.py` | `build_tree` 纯函数 |
 | `runtime/controller.py` | `SessionRuntime`：run 状态、注入、确认、取消 |
 | `runtime/state.py` / `context_state.py` | `RunPhase` / `CommitStatus` / `RunOutcome` / `RuntimeFailure`；`SessionBudgetState` |
-| `runtime/execution.py` | `SessionExecutionMixin.execute`：构造 Agent 并驱动 |
+| `runtime/execution.py` | `TurnExecutor.execute`：构造 Agent 并驱动 |
 | `runtime/confirmation.py` | `ConfirmationCoordinator` |
 | `runtime/event_lifecycle.py` / `event_translation.py` | `EventMapper` 与副作用观察 |
 | `runtime/error_classification.py` | `classify_error` / `friendly_error` |
@@ -77,7 +77,7 @@ class AgentSession: ...
 | 阶段 | 行为 |
 | --- | --- |
 | `_start` | 重置预算状态；`_runtime.start_run()` 生成 run_id、phase=STARTING；emit `session_started`（payload=text，metadata 含 phase / previous_session_id）；构造 history 副本，若有摘要则头部注入 `Message(role="user", content=SUMMARY_PREFIX+summary, id="summary-"+entry_id, parent_id=entry_id)`；返回 `before_ids` |
-| `_run_body` | `SessionExecutionMixin.execute`：排空注入队列 → 构造 Agent（绑 run_id、注入 policy 适配的 `before_tool_call`）→ `await agent.prompt(text)` |
+| `_run_body` | `TurnExecutor.execute`：排空注入队列 → 构造 Agent（绑 run_id、注入 policy 适配的 `before_tool_call`）→ `await agent.prompt(text)` |
 | `_commit`（仅成功） | `begin_finalization()` 关闭输入窗口；过滤 `summary-` 前缀消息；`_persistence.link_parents` 重连 `parent_id`；`drain_subagent_records`；`commit_turn_async(new_messages, turn_usage, context_tokens)`；成功后 `self._history = kept_history` |
 | `_maybe_auto_compact` | commit 后委托 `_compaction.maybe_auto_compact()` 按阈值触发（可能抛 `PersistenceUncertainError` / 取消） |
 | `_finish`（finally） | `finish_run(outcome)`；必要时补发 `turn_end`（metadata 含 terminal_phase / run_outcome / commit_status / post_commit_status / side_effect_state / cleanup_* / error_code）；`drain_subagent_records`；`_event_dispatcher.drain_lifecycle_hooks` |
@@ -105,7 +105,7 @@ class AgentSession: ...
 
 ## 6. SessionManager：多会话管理
 
-`SessionManager(SessionManagerOperations, SessionManagerArchiveOperations, SessionManagerRegistry)`，构造参数含 `max_resident_sessions=32`（LRU 驱逐，保留 current）。
+`SessionManager` 显式组合 `SessionManagerState`、`SessionLifecycleService`、`SessionManagerArchiveService` 与 `SessionRegistry`，构造参数含 `max_resident_sessions=32`（LRU 驱逐，保留 current）。
 
 | 操作 | 语义 |
 | --- | --- |
@@ -157,7 +157,7 @@ class AgentSession: ...
 
 `SessionStore(Protocol)`：`create/get/list/recovery_report/archive/delete/load_messages/load_context/append_message/commit_turn/append_compaction/append_model_change/set_meta/get_meta/append_usage/load_usage/append_subagent_record/load_subagent_records/fork`。
 
-- `JsonFileStore`：`JsonlIndexingMixin + JsonlReadingMixin + JsonlRecoveryMixin + JsonlWritingMixin + JsonlForkingMixin`。
+- `JsonFileStore`：显式组合 `JsonlStorageContext`、`JsonlIndexer`、`JsonlReader`、`JsonlWriter`、`JsonlRecoveryInspector` 与 `JsonlForker`。
 - `MemoryStore`：零文件系统，同语义（含内存事务边界）。
 - `fork(session_id, target_message_id, new_session_id)`：分叉点必须是 user 消息；新 header `parentSession=源 id`；复制切点起、目标前的消息（含压缩记录的 `parentId` 修正）；临时文件 + `os.replace`，**原文件零修改**。
 

@@ -456,24 +456,24 @@ def test_confirm_exact_command_executes_and_suppresses_repopulate():
     """
     app, backend, _ = _make_app()
     backend.input_changed("/tools")
-    assert "tools" in app._suggestions
+    assert "tools" in app._state.suggestions
     backend.suggestion_confirm()
     assert backend.input_texts[-1] == ""  # 清空并执行,而不是填入同名文本
-    assert app._suggestions == []
+    assert app._state.suggestions == []
     # 模拟 textual 异步投递的 Changed 通知(内容 = 填入后的文本)。
     backend.input_changed("/tools")
-    assert app._suggestions == []
+    assert app._state.suggestions == []
     assert backend.suggestion_lines[-1] == []
     # 标志只消费一次:继续编辑恢复正常建议计算。
     backend.input_changed("/to")
-    assert "tools" in app._suggestions
+    assert "tools" in app._state.suggestions
 
 
 def test_confirm_prefix_fills_command_without_immediate_execute():
     """前缀确认保持两段式:填入完整命令名,由下一次 Enter 执行。"""
     app, backend, _ = _make_app()
     backend.input_changed("/to")
-    app._suggestion_index = app._suggestions.index("tools")
+    app._state.suggestion_index = app._state.suggestions.index("tools")
     backend.suggestion_confirm()
     assert backend.input_texts[-1] == "/tools"
 
@@ -486,13 +486,13 @@ def test_selector_empty_arg_shows_all_candidates():
         "model": {"deepseek": ["deepseek-v4-pro", "deepseek-v4-flash"]},
         "effort": ["low", "medium", "high"],
     }
-    app._provider = "deepseek"
+    app._state.provider = "deepseek"
     backend.input_changed("/model ")
-    assert app._suggestions == ["deepseek-v4-pro", "deepseek-v4-flash"]
+    assert app._state.suggestions == ["deepseek-v4-pro", "deepseek-v4-flash"]
     backend.input_changed("/provider ")
-    assert app._suggestions == ["deepseek", "openai"]
+    assert app._state.suggestions == ["deepseek", "openai"]
     backend.input_changed("/effort ")
-    assert app._suggestions == ["low", "medium", "high"]
+    assert app._state.suggestions == ["low", "medium", "high"]
     # 无空格仍是命令名补全,不进选择器。
     backend.input_changed("/model")
-    assert app._suggestions == ["model"]
+    assert app._state.suggestions == ["model"]

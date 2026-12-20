@@ -107,7 +107,7 @@
 | 上下文预算与预检 | `core/context/{budget,preflight,model}.py` |
 | 工具执行并发/超时/清理 | `core/execution/runtime.py` |
 | Subagent 预算/准入/槽位 | `core/subagent/{policy,admission,slots}.py` |
-| 会话提交/回滚/状态机 | `session/run_coordinator.py`、`session/runtime/*`、`session/session.py` 组合的 mixin |
+| 会话提交/回滚/状态机 | `session/run_coordinator.py`、`session/runtime/*`、`session/session.py` 组合的协作者 |
 | JSONL 格式与迁移 | `session/persistence/*`（改格式须升 `CURRENT_VERSION`） |
 | 压缩策略 | `session/compaction/policy.py`、`service.py` |
 | 会话管理（fork/rename/archive） | `session/manager/*` |

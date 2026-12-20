@@ -280,7 +280,7 @@ def test_undo_preview_without_checkpoints():
     """/undo preview 无快照 → 明确提示而不是空消息。"""
     app, _backend = _make_app(FaultyAdmin())
 
-    app._cmd_undo(Command("undo", ("preview",)))
+    app._commands.cmd_undo(Command("undo", ("preview",)))
 
     assert "写前快照: (无)" in _text(app)
 
@@ -291,7 +291,7 @@ def test_undo_preview_lists_target_and_missing_file_note():
     admin.checkpoints = [_Entry(1, "2026-10-25T09:00:00", "/w/new.py", False)]
     app, _backend = _make_app(admin)
 
-    app._cmd_undo(Command("undo", ("preview",)))
+    app._commands.cmd_undo(Command("undo", ("preview",)))
 
     text = _text(app)
     assert "将恢复: /w/new.py (seq=1)" in text
@@ -302,7 +302,7 @@ def test_undo_unknown_action_shows_usage():
     """/undo 未知动作 → 用法提示。"""
     app, _backend = _make_app(FakeAdmin())
 
-    app._cmd_undo(Command("undo", ("sideways",)))
+    app._commands.cmd_undo(Command("undo", ("sideways",)))
 
     assert "用法: /undo [list|preview]" in _text(app)
 
@@ -313,7 +313,7 @@ def test_undo_restore_failure_reports_reason():
     admin.restore_error = OSError("permission denied")
     app, _backend = _make_app(admin)
 
-    app._cmd_undo(Command("undo", ()))
+    app._commands.cmd_undo(Command("undo", ()))
 
     assert "快照操作失败:permission denied" in _text(app)
 
@@ -322,7 +322,7 @@ async def test_export_oserror_is_reported(tmp_path):
     """/export 目标不可写 → 提示失败原因。"""
     app, _backend = _make_app(FakeAdmin())
 
-    app._cmd_export(Command("export", (str(tmp_path),)))
+    app._commands.cmd_export(Command("export", (str(tmp_path),)))
 
     assert "导出失败:" in _text(app)
 
@@ -331,7 +331,7 @@ def test_subagents_without_admin_reports_unsupported():
     """/subagents 未注入维护端口 → 可操作提示。"""
     app, _backend = _make_app(None)
 
-    app._cmd_subagents(Command("subagents", ()))
+    app._commands.cmd_subagents(Command("subagents", ()))
 
     assert "不支持委派管理" in _text(app)
 
@@ -340,7 +340,7 @@ def test_subagents_cancel_requires_identifier():
     """/subagents cancel 缺 id → 用法提示,不触达端口。"""
     app, _backend = _make_app(FakeAdmin())
 
-    app._cmd_subagents(Command("subagents", ("cancel",)))
+    app._commands.cmd_subagents(Command("subagents", ("cancel",)))
 
     assert "用法: /subagents cancel <delegation-id>" in _text(app)
 
@@ -349,7 +349,7 @@ def test_subagents_unknown_action_shows_usage():
     """/subagents 未知动作 → 用法提示。"""
     app, _backend = _make_app(FakeAdmin())
 
-    app._cmd_subagents(Command("subagents", ("explode",)))
+    app._commands.cmd_subagents(Command("subagents", ("explode",)))
 
     assert "用法: /subagents [list|cancel" in _text(app)
 
@@ -360,7 +360,7 @@ def test_subagents_snapshot_failure_reports_reason():
     admin.snapshot_error = ValueError("runner 尚未装配")
     app, _backend = _make_app(admin)
 
-    app._cmd_subagents(Command("subagents", ()))
+    app._commands.cmd_subagents(Command("subagents", ()))
 
     assert "读取委派状态失败:runner 尚未装配" in _text(app)
 
@@ -369,7 +369,7 @@ def test_subagents_empty_active_lists_none():
     """/subagents 无活跃委派 → 显式 (无) 行。"""
     app, _backend = _make_app(FaultyAdmin())
 
-    app._cmd_subagents(Command("subagents", ()))
+    app._commands.cmd_subagents(Command("subagents", ()))
 
     assert "(无)" in _text(app)
 
@@ -380,7 +380,7 @@ async def test_cancel_subagent_failure_reports_diagnostic():
     admin.cancel_error = RuntimeError("boom")
     app, _backend = _make_app(admin)
 
-    app._cmd_subagents(Command("subagents", ("cancel", "d-1")))
+    app._commands.cmd_subagents(Command("subagents", ("cancel", "d-1")))
     for _ in range(20):
         await asyncio.sleep(0)
 
@@ -393,7 +393,7 @@ async def test_reload_failure_reports_diagnostic():
     admin.reload_error = RuntimeError("boom")
     app, _backend = _make_app(admin)
 
-    app._reload_mcp()
+    app._commands.reload_mcp()
     for _ in range(20):
         await asyncio.sleep(0)
 
@@ -404,7 +404,7 @@ def test_context_window_without_admin_reports_unsupported():
     """/context-window 未注入维护端口 → 可操作提示。"""
     app, _backend = _make_app(None)
 
-    app._cmd_context_window(Command("context-window", ()))
+    app._commands.cmd_context_window(Command("context-window", ()))
 
     assert "不支持修改上下文窗口" in _text(app)
 
@@ -416,7 +416,7 @@ def test_context_window_shows_numeric_window_and_source():
         context_window=256_000, window_source="catalog"
     )
 
-    app._cmd_context_window(Command("context-window", ()))
+    app._commands.cmd_context_window(Command("context-window", ()))
 
     text = _text(app)
     assert "上下文窗口: 256,000 · 来源 catalog" in text
@@ -432,7 +432,7 @@ def test_context_window_lists_presets_inside_model_limit():
         window_source="catalog",
     )
 
-    app._cmd_context_window(Command("context-window", ()))
+    app._commands.cmd_context_window(Command("context-window", ()))
 
     text = _text(app)
     assert "模型上限: 1,048,576" in text
@@ -450,7 +450,7 @@ def test_context_window_hides_presets_above_model_limit():
         window_source="catalog",
     )
 
-    app._cmd_context_window(Command("context-window", ()))
+    app._commands.cmd_context_window(Command("context-window", ()))
 
     text = _text(app)
     assert "模型上限: 256,000" in text
@@ -462,7 +462,7 @@ async def test_context_window_accepts_megabyte_suffix():
     admin = FakeAdmin()
     app, _backend = _make_app(admin)
 
-    app._cmd_context_window(Command("context-window", ("1m",)))
+    app._commands.cmd_context_window(Command("context-window", ("1m",)))
     for _ in range(20):
         await asyncio.sleep(0)
 
@@ -474,7 +474,7 @@ async def test_context_window_rejects_zero_value():
     admin = FakeAdmin()
     app, _backend = _make_app(admin)
 
-    app._cmd_context_window(Command("context-window", ("0",)))
+    app._commands.cmd_context_window(Command("context-window", ("0",)))
 
     assert "必须大于 0" in _text(app)
     assert admin.window_calls == []
@@ -484,7 +484,7 @@ def test_undo_list_without_checkpoints():
     """/undo list 无快照 → 明确提示。"""
     app, _backend = _make_app(FaultyAdmin())
 
-    app._cmd_undo(Command("undo", ("list",)))
+    app._commands.cmd_undo(Command("undo", ("list",)))
 
     assert "写前快照: (无)" in _text(app)
 
@@ -493,7 +493,7 @@ def test_reload_mcp_without_admin_reports_unsupported():
     """/mcp reload 未注入维护端口 → 可操作提示。"""
     app, _backend = _make_app(None)
 
-    app._reload_mcp()
+    app._commands.reload_mcp()
 
     assert "不支持重载 MCP" in _text(app)
 
@@ -504,7 +504,7 @@ async def test_context_window_value_error_is_reported():
     admin.window_error = ValueError("窗口超出模型上限")
     app, _backend = _make_app(admin)
 
-    app._cmd_context_window(Command("context-window", ("200k",)))
+    app._commands.cmd_context_window(Command("context-window", ("200k",)))
     for _ in range(20):
         await asyncio.sleep(0)
 
@@ -517,7 +517,7 @@ async def test_context_window_unexpected_error_is_reported():
     admin.window_error = RuntimeError("boom")
     app, _backend = _make_app(admin)
 
-    app._cmd_context_window(Command("context-window", ("64k",)))
+    app._commands.cmd_context_window(Command("context-window", ("64k",)))
     for _ in range(20):
         await asyncio.sleep(0)
 

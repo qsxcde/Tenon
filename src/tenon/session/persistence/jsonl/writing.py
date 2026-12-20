@@ -1,15 +1,17 @@
-"""Write-side operations for the JSONL file store."""
+"""Write-side collaborator for the JSONL file store."""
 
 from __future__ import annotations
 
 import json
 import os
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
 from tenon.core.contracts.messages import Message
 from tenon.session.persistence.codec import _message_to_dict
-from tenon.session.persistence.jsonl.host import JsonlStoreHost
+from tenon.session.persistence.jsonl.context import JsonlStorageContext
+from tenon.session.persistence.jsonl.indexing import JsonlIndexer
 from tenon.session.persistence.models import (
     CURRENT_VERSION,
     CompactionEntry,
@@ -20,8 +22,27 @@ from tenon.session.persistence.models import (
 from tenon.session.persistence.subagent_records import record_to_entry
 
 
-class JsonlWritingMixin(JsonlStoreHost):
+class JsonlWriter:
     """Append records while preserving file and index consistency."""
+
+    def __init__(
+        self,
+        ctx: JsonlStorageContext,
+        indexer: JsonlIndexer,
+        *,
+        build_index: Callable[[Path], dict[str, Any]],
+        read_valid_index: Callable[[Path], dict[str, Any] | None],
+        append_message: Callable[[str, Message], None] | None = None,
+        append_usage: Callable[[str, dict[str, int]], None] | None = None,
+        set_meta: Callable[[str, str, Any], None] | None = None,
+    ) -> None:
+        self._ctx = ctx
+        self._indexer = indexer
+        self._build_index_hook = build_index
+        self._read_valid_index_hook = read_valid_index
+        self._append_message_hook = append_message or self.append_message
+        self._append_usage_hook = append_usage or self.append_usage
+        self._set_meta_hook = set_meta or self.set_meta
 
     def create(
         self,
@@ -32,10 +53,10 @@ class JsonlWritingMixin(JsonlStoreHost):
         model: str | None = None,
         effort: str | None = None,
     ) -> SessionRef:
-        path = self._path(session_id)
-        self._directory.mkdir(parents=True, exist_ok=True)
-        self._private_dir()
-        created_at = self._now()
+        path = self._ctx.path(session_id)
+        self._ctx.directory.mkdir(parents=True, exist_ok=True)
+        self._ctx.private_dir()
+        created_at = self._ctx.now()
         ref = SessionRef(
             id=session_id,
             timestamp=created_at,
@@ -58,23 +79,23 @@ class JsonlWritingMixin(JsonlStoreHost):
             header["model"] = model
         if effort is not None:
             header["effort"] = effort
-        with self._lock_for(path):
+        with self._ctx.lock_for(path):
             if path.exists():
                 raise ValueError(f"会话已存在: {session_id}")
             with path.open("w", encoding="utf-8") as stream:
                 stream.write(json.dumps(header, ensure_ascii=False) + "\n")
                 stream.flush()
                 os.fsync(stream.fileno())
-            self._chmod_private(path)
+            self._ctx.chmod_private(path)
             try:
-                self._safe_write_index(path, self._new_index(path, header))
+                self._indexer.safe_write_index(path, self._indexer.new_index(path, header))
             except Exception:
-                self._invalidate_index(path)
+                self._indexer.invalidate_index(path)
         return ref
 
     def append_message(self, session_id: str, message: Message) -> None:
         record = _message_to_dict(message)
-        record["timestamp"] = self._now()
+        record["timestamp"] = self._ctx.now()
         self._append(session_id, record)
 
     def commit_turn(
@@ -85,22 +106,22 @@ class JsonlWritingMixin(JsonlStoreHost):
         *,
         context_tokens: int | None,
     ) -> None:
-        path = self._path(session_id)
+        path = self._ctx.path(session_id)
         if not path.exists():
             raise ValueError(f"会话不存在: {session_id}")
         if not messages:
             return
-        index_path = self._index_path(path)
-        with self._lock_for(path):
+        index_path = self._indexer.index_path(path)
+        with self._ctx.lock_for(path):
             original_size = path.stat().st_size
             original_index = index_path.read_bytes() if index_path.exists() else None
             try:
                 for message in messages:
-                    self.append_message(session_id, message)
+                    self._append_message_hook(session_id, message)
                 if _has_usage(usage):
-                    self.append_usage(session_id, _usage_record(usage))
+                    self._append_usage_hook(session_id, _usage_record(usage))
                     if context_tokens is not None:
-                        self.set_meta(session_id, "last_context_tokens", context_tokens)
+                        self._set_meta_hook(session_id, "last_context_tokens", context_tokens)
             except BaseException:
                 self._restore_append(path, index_path, original_size, original_index)
                 raise
@@ -116,15 +137,15 @@ class JsonlWritingMixin(JsonlStoreHost):
             stream.truncate(original_size)
             stream.flush()
             os.fsync(stream.fileno())
-        self._chmod_private(path)
+        self._ctx.chmod_private(path)
         if original_index is None:
-            self._invalidate_index(path)
+            self._indexer.invalidate_index(path)
             return
         with index_path.open("wb") as stream:
             stream.write(original_index)
             stream.flush()
             os.fsync(stream.fileno())
-        self._chmod_private(index_path)
+        self._ctx.chmod_private(index_path)
 
     def append_compaction(self, session_id: str, entry: CompactionEntry) -> str:
         self._append(
@@ -134,7 +155,7 @@ class JsonlWritingMixin(JsonlStoreHost):
                 "id": entry.id,
                 "parentId": entry.parent_id,
                 "firstKeptEntryId": entry.first_kept_entry_id,
-                "timestamp": self._now(),
+                "timestamp": self._ctx.now(),
                 "summary": entry.summary,
                 "details": entry.details,
             },
@@ -145,7 +166,7 @@ class JsonlWritingMixin(JsonlStoreHost):
         """Append a parent-owned record without touching the derived activity index."""
         if not isinstance(record, SubagentRunRecord):
             raise TypeError("record must be a SubagentRunRecord")
-        self._append(session_id, record_to_entry(record, timestamp=self._now()))
+        self._append(session_id, record_to_entry(record, timestamp=self._ctx.now()))
 
     def append_model_change(
         self,
@@ -154,7 +175,7 @@ class JsonlWritingMixin(JsonlStoreHost):
         model: str = "",
         effort: str = "",
     ) -> None:
-        record: dict[str, Any] = {"type": "model_change", "timestamp": self._now()}
+        record: dict[str, Any] = {"type": "model_change", "timestamp": self._ctx.now()}
         if model:
             record["model"] = model
         if effort:
@@ -164,7 +185,7 @@ class JsonlWritingMixin(JsonlStoreHost):
     def set_meta(self, session_id: str, key: str, value: Any) -> None:
         self._append(
             session_id,
-            {"type": "meta", "key": key, "value": value, "timestamp": self._now()},
+            {"type": "meta", "key": key, "value": value, "timestamp": self._ctx.now()},
         )
 
     def archive(self, session_id: str, *, archived: bool = True) -> None:
@@ -176,26 +197,21 @@ class JsonlWritingMixin(JsonlStoreHost):
     def delete(self, session_id: str) -> None:
         """Delete one validated session file and its derived index."""
         path = self._validated_session_path(session_id)
-        index_path = self._index_path(path)
-        with self._lock_for(path):
+        index_path = self._indexer.index_path(path)
+        with self._ctx.lock_for(path):
             if index_path.is_symlink():
                 raise ValueError(f"拒绝删除符号链接索引: {session_id}")
             if index_path.exists():
                 index_path.unlink()
-            try:
-                path.unlink()
-            except OSError:
-                # The source JSONL remains the authority; a future read can
-                # rebuild the missing derived index after a failed deletion.
-                raise
+            path.unlink()
 
     def _validated_session_path(self, session_id: str) -> Path:
         if not isinstance(session_id, str) or not session_id:
             raise ValueError("会话 id 不能为空")
         if session_id in {".", ".."} or "/" in session_id or "\\" in session_id:
             raise ValueError(f"非法会话 id: {session_id}")
-        path = self._path(session_id)
-        if path.parent != self._directory:
+        path = self._ctx.path(session_id)
+        if path.parent != self._ctx.directory:
             raise ValueError(f"会话 id 越界: {session_id}")
         if path.is_symlink():
             raise ValueError(f"拒绝删除符号链接会话: {session_id}")
@@ -203,22 +219,12 @@ class JsonlWritingMixin(JsonlStoreHost):
             raise ValueError(f"会话不存在: {session_id}")
         return path
 
-    def get_meta(self, session_id: str, key: str) -> Any | None:
-        path = self._path(session_id)
-        if not path.exists():
-            raise ValueError(f"会话不存在: {session_id}")
-        found = None
-        for entry in self._iter_entries(path):
-            if entry.get("type") == "meta" and entry.get("key") == key:
-                found = entry.get("value")
-        return found
-
     def append_usage(self, session_id: str, usage: dict[str, int]) -> None:
         self._append(
             session_id,
             {
                 "type": "usage",
-                "timestamp": self._now(),
+                "timestamp": self._ctx.now(),
                 "input": int(usage.get("input_tokens", 0) or 0),
                 "output": int(usage.get("output_tokens", 0) or 0),
                 "reasoning": int(usage.get("reasoning_tokens", 0) or 0),
@@ -226,47 +232,25 @@ class JsonlWritingMixin(JsonlStoreHost):
             },
         )
 
-    def load_usage(self, session_id: str) -> UsageStats:
-        path = self._path(session_id)
-        if not path.exists():
-            raise ValueError(f"会话不存在: {session_id}")
-        index = self._index_for_read(path)
-        if index is not None:
-            try:
-                usage = index["usage"]
-                return UsageStats(
-                    **{key: int(usage.get(key, 0) or 0) for key in UsageStats.__dataclass_fields__}
-                )
-            except (AttributeError, TypeError, ValueError):
-                pass
-        return _sum_usage(self._iter_entries(path))
-
     def _append(self, session_id: str, record: dict[str, Any]) -> None:
-        """Append one record and update the derived index incrementally.
-
-        The index is read **before** the JSONL write so its fingerprint still
-        matches the file on disk; reading afterwards always failed validation
-        and silently degraded every append into a full rebuild (O(n²)).
-        A crash between the two steps only leaves a stale index, which the next
-        read detects and rebuilds — JSONL stays the single source of truth.
-        """
-        path = self._path(session_id)
+        """Append one record and update the derived index incrementally."""
+        path = self._ctx.path(session_id)
         if not path.exists():
             raise ValueError(f"会话不存在: {session_id}")
-        with self._lock_for(path):
-            index = self._read_valid_index(path)
+        with self._ctx.lock_for(path):
+            index = self._read_valid_index_hook(path)
             if index is not None:
-                index = self._apply_index_record_detached(index, path, record)
+                index = self._indexer.apply_index_record_detached(index, path, record)
             with path.open("a", encoding="utf-8") as stream:
                 stream.write(json.dumps(record, ensure_ascii=False) + "\n")
                 stream.flush()
                 os.fsync(stream.fileno())
-            self._chmod_private(path)
+            self._ctx.chmod_private(path)
             if index is None:
-                index = self._build_index(path)
+                index = self._build_index_hook(path)
             else:
-                index = self._refresh_index_source(path, index)
-            self._safe_write_index(path, index)
+                index = self._indexer.refresh_index_source(path, index)
+            self._indexer.safe_write_index(path, index)
 
 
 def _has_usage(usage: UsageStats) -> bool:
@@ -277,18 +261,4 @@ def _usage_record(usage: UsageStats) -> dict[str, int]:
     return {field: int(getattr(usage, field)) for field in UsageStats.__dataclass_fields__}
 
 
-def _sum_usage(entries) -> UsageStats:
-    total = UsageStats()
-    for entry in entries:
-        if entry.get("type") != "usage":
-            continue
-        total = UsageStats(
-            input_tokens=total.input_tokens + int(entry.get("input", 0) or 0),
-            output_tokens=total.output_tokens + int(entry.get("output", 0) or 0),
-            reasoning_tokens=total.reasoning_tokens + int(entry.get("reasoning", 0) or 0),
-            cached_tokens=total.cached_tokens + int(entry.get("cached", 0) or 0),
-        )
-    return total
-
-
-__all__ = ["JsonlWritingMixin"]
+__all__ = ["JsonlWriter"]

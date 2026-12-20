@@ -39,11 +39,11 @@ def test_session_switch_refreshes_skill_registry_and_diagnostics():
         refresh_skills=refresh_skills,
     )
     manager.create()
-    app._cmd_sessions(Command("sessions", ("new",), "new"))
+    app._sessions.cmd_sessions(Command("sessions", ("new",), "new"))
 
     assert refreshed
-    assert app._skills_by_name["using-superpowers"].package_id == "superpowers"
-    assert app._skill_diagnostics == ["package_reload: ok"]
+    assert app._state.skills_by_name["using-superpowers"].package_id == "superpowers"
+    assert app._state.skill_diagnostics == ["package_reload: ok"]
 
 
 async def test_large_restore_drops_result_after_session_switch(monkeypatch):
@@ -468,8 +468,8 @@ def test_sessions_no_args_opens_inline_picker():
     assert backend.input_texts[-1] == "/sessions "
     # 输入变更 → 候选 = 会话 id 列表
     backend.input_changed("/sessions ")
-    assert app._suggestion_kind == "value"
-    assert manager.current.session_id in app._suggestions
+    assert app._state.suggestion_kind == "value"
+    assert manager.current.session_id in app._state.suggestions
 
 
 def test_sessions_picker_confirm_switches_session():
@@ -481,8 +481,8 @@ def test_sessions_picker_confirm_switches_session():
     backend.submit("/sessions")
     backend.input_changed("/sessions ")
     # 选中 first(历史会话)→ 确认切换
-    app._suggestions = [first.session_id, other.session_id]
-    app._suggestion_index = 0
+    app._state.suggestions = [first.session_id, other.session_id]
+    app._state.suggestion_index = 0
     app._on_suggestion_confirm()
     assert manager.current is first
     text = _rendered_text(app, backend)

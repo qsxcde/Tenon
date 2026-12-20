@@ -2,206 +2,226 @@
 
 from __future__ import annotations
 
-from collections import OrderedDict
+from collections.abc import Callable
+from typing import Any
 
 from ..presentation.blocks import Component
 from ..presentation.primitives import RichLine
 from .transcript_index import TranscriptLayoutIndex
-from .transcript_layout import TranscriptLayoutMixin
-from .transcript_progressive import ProgressiveTranscriptMixin
+from .transcript_layout import TranscriptLayoutEngine, TranscriptState
+from .transcript_progressive import render_progressive as _render_progressive
 
 
-class Transcript(ProgressiveTranscriptMixin, TranscriptLayoutMixin, Component):
-    """聊天区视口:有序子块 + 滚动状态(follow-end)+ 行→块映射(点击命中)。
-
-    滚动语义(对应 spec「alt 屏渲染与滚动」):
-    - ``follow=True`` 跟底(新内容自动可见);上滚解除跟随;滚到底部恢复跟随;
-    - ``block_at(relative_y)`` 把视口行号映射回所属块(design D4,供工具点击折叠)。
-    """
+class Transcript(Component):
+    """聊天区视口:有序子块 + 滚动状态(follow-end)+ 行→块映射(点击命中)。"""
 
     def __init__(self, *, cache_capacity: int = 512, max_width_variants: int = 3) -> None:
         super().__init__()
-        self._blocks: list[Component] = []
-        self.follow = True
-        self._scroll_top = 0
-        self._line_blocks: list[Component | None] = []
-        self._cache_capacity = max(1, int(cache_capacity))
-        self._cache_line_capacity = max(64, self._cache_capacity * 8)
-        self._max_width_variants = max(1, int(max_width_variants))
-        self._layout_cache: OrderedDict[tuple[int, int, int], list[RichLine]] = OrderedDict()
-        self._last_total = 0
-        self._last_block_count = 0
-        self._new_output_count = 0
-        self.visible_range = (0, 0)
-        self.overscan = 2
-        self.layout_index: list[tuple[int, int, Component]] = []
-        self._range_starts: list[int] = []
-        self.overscan_range = (0, 0)
-        self.cache_hits = 0
-        self.cache_misses = 0
-        self._layout_index = TranscriptLayoutIndex(max_width_variants=max_width_variants)
-        self._anchor: tuple[int, int] | None = None
-        self._restore_anchor = False
-        self._last_width: int | None = None
-        self.layout_stats = {
-            "blocks_inspected": 0,
-            "blocks_materialized": 0,
-            "index_updates": 0,
-        }
+        capacity = max(1, int(cache_capacity))
+        variants = max(1, int(max_width_variants))
+        self._state = TranscriptState(
+            cache_capacity=capacity,
+            cache_line_capacity=max(64, capacity * 8),
+            max_width_variants=variants,
+            layout_index_store=TranscriptLayoutIndex(max_width_variants=max_width_variants),
+        )
+        self._layout = TranscriptLayoutEngine(self._state)
+
+    @property
+    def follow(self) -> bool:
+        return self._state.follow
+
+    @follow.setter
+    def follow(self, value: bool) -> None:
+        self._state.follow = value
+
+    @property
+    def visible_range(self) -> tuple[int, int]:
+        return self._state.visible_range
+
+    @property
+    def overscan(self) -> int:
+        return self._state.overscan
+
+    @overscan.setter
+    def overscan(self, value: int) -> None:
+        self._state.overscan = value
+
+    @property
+    def overscan_range(self) -> tuple[int, int]:
+        return self._state.overscan_range
+
+    @property
+    def layout_index(self) -> list[tuple[int, int, Component]]:
+        return self._state.layout_index
+
+    @property
+    def cache_hits(self) -> int:
+        return self._state.cache_hits
+
+    @property
+    def cache_misses(self) -> int:
+        return self._state.cache_misses
+
+    @property
+    def cache_rows(self) -> int:
+        return self._layout.cache_rows
+
+    @property
+    def layout_stats(self) -> dict[str, int]:
+        return self._state.layout_stats
+
+    @property
+    def new_output_count(self) -> int:
+        return self._state.new_output_count
+
+    @property
+    def blocks(self) -> list[Component]:
+        return list(self._state.blocks)
+
+    @property
+    def block_count(self) -> int:
+        return len(self._state.blocks)
+
+    @property
+    def cache_entries(self) -> int:
+        return len(self._state.layout_cache)
+
+    @property
+    def cache_line_capacity(self) -> int:
+        return self._state.cache_line_capacity
+
+    def iter_blocks(self):
+        return iter(self._state.blocks)
 
     def append(self, block: Component) -> None:
-        self._blocks.append(block)
-        self._layout_index.register(block)
+        self._state.blocks.append(block)
+        self._state.layout_index_store.register(block)
         add_listener = getattr(block, "add_touch_listener", None)
         if add_listener is not None:
             add_listener(self._on_block_touched)
 
     def insert(self, index: int, block: Component) -> None:
         """在指定位置插入块，并同步布局索引中的顺序。"""
-        index = max(0, min(int(index), len(self._blocks)))
-        self._blocks.insert(index, block)
-        self._layout_index.insert(index, block)
+        state = self._state
+        index = max(0, min(int(index), len(state.blocks)))
+        state.blocks.insert(index, block)
+        state.layout_index_store.insert(index, block)
         add_listener = getattr(block, "add_touch_listener", None)
         if add_listener is not None:
             add_listener(self._on_block_touched)
-        self.layout_index = []
-        self._range_starts = []
-        self._line_blocks = []
+        state.layout_index = []
+        state.range_starts = []
+        state.line_blocks = []
 
     def _on_block_touched(self, block: Component) -> None:
-        self._layout_index.invalidate(block)
-        token = self._layout_index.token_for(block)
+        state = self._state
+        state.layout_index_store.invalidate(block)
+        token = state.layout_index_store.token_for(block)
         if token is not None:
-            for key in list(self._layout_cache):
+            for key in list(state.layout_cache):
                 if key[0] == token:
-                    del self._layout_cache[key]
-        if not self.follow and self._anchor is not None:
-            self._restore_anchor = True
+                    del state.layout_cache[key]
+        if not state.follow and state.anchor is not None:
+            state.restore_anchor = True
 
     def remove(self, block: Component) -> None:
         """移除一个块并清理其所有宽度/revision 布局缓存。"""
-        removed_index = self._blocks.index(block)
-        self._blocks.remove(block)
+        state = self._state
+        removed_index = state.blocks.index(block)
+        state.blocks.remove(block)
         remove_listener = getattr(block, "remove_touch_listener", None)
         if remove_listener is not None:
             remove_listener(self._on_block_touched)
-        token = self._layout_index.token_for(block)
-        if self._anchor is not None and self._anchor[0] == token:
-            neighbors = self._blocks[removed_index:] + self._blocks[:removed_index]
-            replacement = next((self._layout_index.token_for(item) for item in neighbors), None)
-            self._anchor = (replacement, 0) if replacement is not None else None
-            self._restore_anchor = self._anchor is not None and not self.follow
-        self._layout_index.unregister(block)
-        for key in list(self._layout_cache):
+        token = state.layout_index_store.token_for(block)
+        if state.anchor is not None and state.anchor[0] == token:
+            neighbors = state.blocks[removed_index:] + state.blocks[:removed_index]
+            replacement = next(
+                (state.layout_index_store.token_for(item) for item in neighbors), None
+            )
+            state.anchor = (replacement, 0) if replacement is not None else None
+            state.restore_anchor = state.anchor is not None and not state.follow
+        state.layout_index_store.unregister(block)
+        for key in list(state.layout_cache):
             if key[0] == token:
-                del self._layout_cache[key]
-        self.layout_index = []
-        self._range_starts = []
-        self._line_blocks = []
+                del state.layout_cache[key]
+        state.layout_index = []
+        state.range_starts = []
+        state.line_blocks = []
 
     def clear(self) -> None:
         """清空聊天区(/clear 命令):重置块与滚动状态。"""
-        for block in self._blocks:
+        state = self._state
+        for block in state.blocks:
             remove_listener = getattr(block, "remove_touch_listener", None)
             if remove_listener is not None:
                 remove_listener(self._on_block_touched)
-        self._blocks.clear()
-        self._layout_index.clear()
-        self.follow = True
-        self._scroll_top = 0
-        self._line_blocks = []
-        self._layout_cache.clear()
-        self._last_total = 0
-        self._last_block_count = 0
-        self._new_output_count = 0
-        self.visible_range = (0, 0)
-        self.layout_index = []
-        self._range_starts = []
-        self.overscan_range = (0, 0)
-        self._anchor = None
-        self._restore_anchor = False
-        self._last_width = None
-        self.layout_stats = {
+        state.blocks.clear()
+        state.layout_index_store.clear()
+        state.follow = True
+        state.scroll_top = 0
+        state.line_blocks = []
+        state.layout_cache.clear()
+        state.last_total = 0
+        state.last_block_count = 0
+        state.new_output_count = 0
+        state.visible_range = (0, 0)
+        state.layout_index = []
+        state.range_starts = []
+        state.overscan_range = (0, 0)
+        state.anchor = None
+        state.restore_anchor = False
+        state.last_width = None
+        state.layout_stats = {
             "blocks_inspected": 0,
             "blocks_materialized": 0,
             "index_updates": 0,
         }
 
-    @property
-    def new_output_count(self) -> int:
-        """用户离开底部后累积的新输出块数量。"""
-        return self._new_output_count
-
-    @property
-    def blocks(self) -> list[Component]:
-        return list(self._blocks)
-
-    @property
-    def block_count(self) -> int:
-        """Return the number of blocks without copying the transcript."""
-        return len(self._blocks)
-
-    def iter_blocks(self):
-        """Iterate over blocks for read-only diagnostics without materializing a list."""
-        return iter(self._blocks)
-
-    @property
-    def cache_entries(self) -> int:
-        """Return the number of materialized layout cache entries."""
-        return len(self._layout_cache)
-
-    @property
-    def cache_line_capacity(self) -> int:
-        """Return the approximate row budget used for RichLine eviction."""
-        return self._cache_line_capacity
-
     def block_at(self, relative_y: int) -> Component | None:
-        """返回视口第 relative_y 行所属的块(越界 / 空返回 None)。"""
-        if 0 <= relative_y < len(self._line_blocks):
-            return self._line_blocks[relative_y]
+        if 0 <= relative_y < len(self._state.line_blocks):
+            return self._state.line_blocks[relative_y]
         return None
 
     def scroll(self, delta: int) -> None:
-        """按 delta 行滚动;正数上滚(朝向历史,解除跟随),负数下滚(朝向底部)。"""
         if delta > 0:
-            self.follow = False
-            self._restore_anchor = False
-        self._scroll_top = max(0, self._scroll_top - delta)
+            self._state.follow = False
+            self._state.restore_anchor = False
+        self._state.scroll_top = max(0, self._state.scroll_top - delta)
 
     def scroll_to_bottom(self) -> None:
-        self.follow = True
-        self._scroll_top = 0
-        self._new_output_count = 0
-        self._restore_anchor = False
+        self._state.follow = True
+        self._state.scroll_top = 0
+        self._state.new_output_count = 0
+        self._state.restore_anchor = False
 
-    def _restore_anchor_start(self, width: int, height: int, total: int) -> int | None:
-        if self.follow or not self._restore_anchor or self._anchor is None:
-            return None
-        token, local_row = self._anchor
-        position = self._layout_index.position(width, token)
-        if position is None:
-            self._restore_anchor = False
-            return None
-        block_start, block_height, _ = position
-        if block_height <= local_row:
-            self._restore_anchor = False
-            return None
-        self._restore_anchor = False
-        return max(0, min(block_start + local_row, max(0, total - height)))
+    def all_rich(self, width: int) -> list[RichLine]:
+        return self._layout.rows(width)[0]
 
-    def _capture_anchor(self, width: int) -> None:
-        if self.follow:
-            self._anchor = None
-            return
-        for relative_row, block in enumerate(self._line_blocks):
-            if block is None:
-                continue
-            token = self._layout_index.token_for(block)
-            if token is None:
-                continue
-            absolute_row = self.visible_range[0] + relative_row
-            mapped = self._layout_index.block_at(width, absolute_row)
-            local_row = mapped[1] if mapped is not None and mapped[0] is block else 0
-            self._anchor = (token, local_row)
-            return
-        self._anchor = None
+    def all_lines(self, width: int) -> list[str]:
+        return list(self.iter_lines(width))
+
+    def iter_lines(self, width: int):
+        return self._layout.iter_lines(width)
+
+    def render(self, width: int, height: int = 0, transient: Any = None) -> list[RichLine]:
+        return self._layout.render(width, height, transient=transient)
+
+    async def render_progressive(
+        self,
+        width: int,
+        height: int,
+        transient: Any = None,
+        *,
+        yield_every: int = 32,
+        is_current: Callable[[], bool] | None = None,
+    ) -> list[RichLine]:
+        return await _render_progressive(
+            self._state,
+            self._layout,
+            width,
+            height,
+            transient=transient,
+            yield_every=yield_every,
+            is_current=is_current,
+        )

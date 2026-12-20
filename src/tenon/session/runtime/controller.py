@@ -8,24 +8,24 @@ from collections.abc import Callable
 from typing import Any
 
 from tenon.core import Agent
+from tenon.core.context.contracts import ContextTransformer
 from tenon.core.context.model import AgentContext
 from tenon.core.contracts.events import AgentEvent, EventType
 from tenon.core.contracts.hooks import HookDiagnostic
+from tenon.core.contracts.messages import Message
+from tenon.core.contracts.ports import ApprovalPolicy
 from tenon.core.orchestration.config import AgentLoopConfig
 from tenon.session.persistence.models import UsageStats
 from tenon.session.runtime.confirmation import ConfirmationCoordinator
-from tenon.session.runtime.event_lifecycle import RuntimeEventMixin
-from tenon.session.runtime.event_mapper import SideEffectObserver
-from tenon.session.runtime.execution import SessionExecutionMixin
-from tenon.session.runtime.state import (
-    CommitStatus,
-    RunOutcome,
-    RunPhase,
-    RunState,
-    RuntimeFailure,
+from tenon.session.runtime.event_lifecycle import (
+    RuntimeEventPublisher,
+    accumulate_usage,
+    idle_outcome,
+    resolve_finish_outcome,
 )
-
-AgentFactory = Callable[[AgentContext, AgentLoopConfig, int], Agent]
+from tenon.session.runtime.event_mapper import SideEffectObserver
+from tenon.session.runtime.execution import AgentFactory, TurnExecutor
+from tenon.session.runtime.state import RunOutcome, RunPhase, RunState, RuntimeFailure
 
 
 def _default_agent_factory(
@@ -34,7 +34,7 @@ def _default_agent_factory(
     return Agent(context, config, recursion_limit=recursion_limit)
 
 
-class SessionRuntime(RuntimeEventMixin, SessionExecutionMixin):
+class SessionRuntime:
     """Own mutable state associated with one active AgentSession run."""
 
     def __init__(
@@ -60,6 +60,56 @@ class SessionRuntime(RuntimeEventMixin, SessionExecutionMixin):
         self.turn_usage = UsageStats()
         self.agent: Agent | None = None
         self._hook_diagnostics: list[HookDiagnostic] = []
+        self._events = RuntimeEventPublisher(
+            get_state=lambda: self._state,
+            side_effects=self._side_effects,
+            event_handler=self._event_handler,
+        )
+        self._executor = TurnExecutor(
+            agent_factory=self._agent_factory,
+            session_id=self._session_id,
+            confirmation_timeout=self._confirmation_timeout,
+            confirmation=self.confirmation,
+            inject_queue=self.inject_queue,
+            handle_event=self._handle_event,
+            hook_diagnostics=self._hook_diagnostics,
+            get_active_run_id=lambda: self.active_run_id,
+            set_agent=self._set_agent,
+            set_current_task=self._set_current_task,
+        )
+
+    def _set_agent(self, agent: Agent | None) -> None:
+        self.agent = agent
+
+    def _set_current_task(self, task: asyncio.Task[None] | None) -> None:
+        self.current_task = task
+
+    def _handle_event(self, event: AgentEvent, run_id: str) -> None:
+        self._events.handle_event(event, run_id)
+
+    def observe_event(self, event: AgentEvent) -> None:
+        self._events.observe_event(event)
+
+    async def execute(
+        self,
+        config: AgentLoopConfig,
+        text: str,
+        *,
+        history: list[Message],
+        recursion_limit: int,
+        tool_timeout: float | None,
+        policy: ApprovalPolicy | None = None,
+        transform_context: ContextTransformer | None = None,
+    ) -> list[Message]:
+        return await self._executor.execute(
+            config,
+            text,
+            history=history,
+            recursion_limit=recursion_limit,
+            tool_timeout=tool_timeout,
+            policy=policy,
+            transform_context=transform_context,
+        )
 
     @property
     def agent_factory(self) -> AgentFactory:
@@ -184,24 +234,9 @@ class SessionRuntime(RuntimeEventMixin, SessionExecutionMixin):
             self.agent = None
             self.confirmation.clear()
             self._clear_injected_messages()
-            if self.last_outcome is not None:
-                return self.last_outcome
-            run_id = self._state.run_id or ""
-            self.last_outcome = RunOutcome(
-                run_id=run_id,
-                phase=RunPhase.COMPLETED,
-                commit_status=CommitStatus.NOT_ATTEMPTED,
-            )
+            self.last_outcome = idle_outcome(self._state, self.last_outcome)
             return self.last_outcome
-        if isinstance(outcome, RunOutcome):
-            resolved = outcome
-            target: RunPhase | None = outcome.phase
-        else:
-            target = outcome
-            resolved = RunOutcome(
-                run_id=self._state.run_id or "",
-                phase=target or self._state.phase,
-            )
+        resolved, target = resolve_finish_outcome(self._state, outcome)
         if target is not None and self._state.phase is not target:
             self._state.transition(target)
         if self._state.phase is not RunPhase.FINALIZING:
@@ -219,13 +254,7 @@ class SessionRuntime(RuntimeEventMixin, SessionExecutionMixin):
             self.inject_queue.get_nowait()
 
     def record_usage(self, payload: dict[str, Any]) -> None:
-        self.turn_usage = UsageStats(
-            input_tokens=self.turn_usage.input_tokens + int(payload.get("input_tokens", 0) or 0),
-            output_tokens=self.turn_usage.output_tokens + int(payload.get("output_tokens", 0) or 0),
-            reasoning_tokens=self.turn_usage.reasoning_tokens
-            + int(payload.get("reasoning_tokens", 0) or 0),
-            cached_tokens=self.turn_usage.cached_tokens + int(payload.get("cached_tokens", 0) or 0),
-        )
+        self.turn_usage = accumulate_usage(self.turn_usage, payload)
 
     def abort(self) -> bool:
         active = self.phase is not RunPhase.IDLE or self.current_task is not None

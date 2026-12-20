@@ -1,21 +1,32 @@
-"""TUI 工具事件到工具块的按调用 ID 投影。"""
+"""TUI 工具事件到工具块的按调用 ID 投影协作者。"""
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from typing import Any
 
 from tenon.core.contracts.events import AgentEvent, EventType
 from tenon.core.contracts.tool_status import ToolLifecycleStatus
 
 from ..presentation.blocks import CancelledBlock, ToolCallBlock, ToolGroupBlock
-from .host import TuiModelHost
+from .model_state import ModelState
 from .tool_lifecycle import is_terminal, normalize_status
 
 
-class ToolEventMixin(TuiModelHost):
+class ToolProjector:
     """维护工具块、活动工具集合和结果统计。"""
 
-    def _apply_tool_call(self, event: AgentEvent) -> None:
+    def __init__(
+        self,
+        state: ModelState,
+        *,
+        cancel_subagents: Callable[[AgentEvent | None], None],
+    ) -> None:
+        self._state = state
+        self._cancel_subagents = cancel_subagents
+
+    def apply_tool_call(self, event: AgentEvent) -> None:
+        state = self._state
         for call in event.payload or []:
             name = call.get("name", "?") if isinstance(call, dict) else "?"
             args = call.get("args", {}) if isinstance(call, dict) else {}
@@ -25,10 +36,11 @@ class ToolEventMixin(TuiModelHost):
             block = self._get_or_create_tool_block(call_id, str(name), args)
             block.set_queued()
             self._track_pending(block)
-        self.activity_visible = False
-        self._assistant = None
+        state.activity_visible = False
+        state.assistant = None
 
-    def _apply_tool_lifecycle(self, event: AgentEvent) -> None:
+    def apply_tool_lifecycle(self, event: AgentEvent) -> None:
+        state = self._state
         metadata = self._event_metadata(event)
         call_id = str(metadata.get("tool_call_id") or "")
         payload = event.payload if isinstance(event.payload, dict) else {}
@@ -57,20 +69,21 @@ class ToolEventMixin(TuiModelHost):
             self._remove_pending_tool(block)
         else:
             self._track_pending(block)
-        self.activity_visible = not self._pending_tools
+        state.activity_visible = not state.pending_tools
 
-    def _apply_tool_result(self, event: AgentEvent) -> None:
+    def apply_tool_result(self, event: AgentEvent) -> None:
+        state = self._state
         metadata = self._event_metadata(event)
         payload_text = str(event.payload or "")
         call_id = str(metadata.get("tool_call_id") or "")
-        if not call_id or call_id not in self._result_event_ids:
+        if not call_id or call_id not in state.result_event_ids:
             if call_id:
-                self._result_event_ids.add(call_id)
-            self.output_stats["results"] += 1
-            self.output_stats["bytes"] += _int_or_default(
+                state.result_event_ids.add(call_id)
+            state.output_stats["results"] += 1
+            state.output_stats["bytes"] += _int_or_default(
                 metadata.get("total_bytes"), len(payload_text.encode("utf-8"))
             )
-            self.output_stats["lines"] += _int_or_default(
+            state.output_stats["lines"] += _int_or_default(
                 metadata.get("total_lines"), len(payload_text.splitlines())
             )
             if metadata.get("truncated_by") or metadata.get("completeness") in {
@@ -78,7 +91,7 @@ class ToolEventMixin(TuiModelHost):
                 "incomplete",
                 "unsupported",
             }:
-                self.output_stats["truncated"] += 1
+                state.output_stats["truncated"] += 1
         block = self._take_pending_tool(metadata.get("tool_call_id"))
         if block is None:
             name = str(metadata.get("tool_name") or "?")
@@ -97,10 +110,11 @@ class ToolEventMixin(TuiModelHost):
                 error_code=metadata.get("error_code"),
             )
         self._remove_pending_tool(block)
-        if not self._pending_tools:
-            self.activity_visible = True
+        if not state.pending_tools:
+            state.activity_visible = True
 
-    def _event_metadata(self, event: AgentEvent) -> dict[str, Any]:
+    @staticmethod
+    def _event_metadata(event: AgentEvent) -> dict[str, Any]:
         metadata = dict(event.metadata or {})
         for field_name in (
             "session_id",
@@ -126,7 +140,7 @@ class ToolEventMixin(TuiModelHost):
         name: str,
         args: dict[str, object],
     ) -> ToolCallBlock:
-        block = self._tool_blocks_by_id.get(call_id) if call_id else None
+        block = self._state.tool_blocks_by_id.get(call_id) if call_id else None
         if block is not None:
             if block.name == "?" and name != "?":
                 block.name = name
@@ -134,57 +148,57 @@ class ToolEventMixin(TuiModelHost):
                 block.args = args
             return block
         block = ToolCallBlock(name, args, call_id=call_id)
-        self._append_tool_block(block)
+        self.append_tool_block(block)
         if call_id:
-            self._tool_blocks_by_id[call_id] = block
+            self._state.tool_blocks_by_id[call_id] = block
         return block
 
-    def _append_tool_block(self, block: ToolCallBlock) -> None:
+    def append_tool_block(self, block: ToolCallBlock) -> None:
         """追加工具块；连续调用共享一个可折叠的分组摘要头。"""
-        blocks = self.transcript.blocks
+        blocks = self._state.transcript.blocks
         last = blocks[-1] if blocks else None
         if isinstance(last, ToolCallBlock) and isinstance(last.group, ToolGroupBlock):
             last.group.add(block)
         elif isinstance(last, ToolCallBlock):
             group = ToolGroupBlock()
-            self.transcript.insert(len(blocks) - 1, group)
+            self._state.transcript.insert(len(blocks) - 1, group)
             group.add(last)
             group.add(block)
-        self.transcript.append(block)
+        self._state.transcript.append(block)
 
     def _track_pending(self, block: ToolCallBlock) -> None:
-        if block not in self._pending_tools:
-            self._pending_tools.append(block)
+        if block not in self._state.pending_tools:
+            self._state.pending_tools.append(block)
         if block.call_id:
-            self._pending_tools_by_id[block.call_id] = block
+            self._state.pending_tools_by_id[block.call_id] = block
 
     def _remove_pending_tool(self, block: ToolCallBlock) -> None:
-        if block in self._pending_tools:
-            self._pending_tools.remove(block)
-        if block.call_id and self._pending_tools_by_id.get(block.call_id) is block:
-            self._pending_tools_by_id.pop(block.call_id, None)
+        if block in self._state.pending_tools:
+            self._state.pending_tools.remove(block)
+        if block.call_id and self._state.pending_tools_by_id.get(block.call_id) is block:
+            self._state.pending_tools_by_id.pop(block.call_id, None)
 
     def _take_pending_tool(self, call_id: object) -> ToolCallBlock | None:
-        block = self._pending_tools_by_id.get(str(call_id)) if call_id else None
+        state = self._state
+        block = state.pending_tools_by_id.get(str(call_id)) if call_id else None
         if block is not None:
             self._remove_pending_tool(block)
             return block
-        if call_id:
+        if call_id or not state.pending_tools:
             return None
-        if not self._pending_tools:
-            return None
-        block = self._pending_tools.pop(0)
+        block = state.pending_tools.pop(0)
         if block.call_id:
-            self._pending_tools_by_id.pop(block.call_id, None)
+            state.pending_tools_by_id.pop(block.call_id, None)
         return block
 
-    def _apply_confirmation(self, event: AgentEvent) -> None:
+    def apply_confirmation(self, event: AgentEvent) -> None:
+        state = self._state
         payload = event.payload if isinstance(event.payload, dict) else {}
         metadata = self._event_metadata(event)
         call_id = str(payload.get("tool_call_id") or metadata.get("tool_call_id") or "")
-        block = self._pending_tools_by_id.get(call_id) if call_id else None
-        if block is None and not call_id and self._pending_tools:
-            block = self._pending_tools[0]
+        block = state.pending_tools_by_id.get(call_id) if call_id else None
+        if block is None and not call_id and state.pending_tools:
+            block = state.pending_tools[0]
         if block is None and call_id:
             block = self._get_or_create_tool_block(
                 call_id,
@@ -194,19 +208,18 @@ class ToolEventMixin(TuiModelHost):
         if block is not None:
             block.set_awaiting()
             self._track_pending(block)
-        self.activity_visible = False
+        state.activity_visible = False
 
-    def _apply_cancelled(self, event: AgentEvent) -> None:
-        cancel_subagents = getattr(self, "_cancel_active_subagents", None)
-        if callable(cancel_subagents):
-            cancel_subagents(event)
+    def apply_cancelled(self, event: AgentEvent) -> None:
+        state = self._state
+        self._cancel_subagents(event)
         metadata = self._event_metadata(event)
         target_id = str(metadata.get("tool_call_id") or "")
-        blocks = list(self._pending_tools)
+        blocks = list(state.pending_tools)
         if target_id:
             blocks = [
                 block
-                for block in self.transcript.blocks
+                for block in state.transcript.blocks
                 if isinstance(block, ToolCallBlock) and block.call_id == target_id
             ]
         for block in blocks:
@@ -221,9 +234,9 @@ class ToolEventMixin(TuiModelHost):
                     elapsed_ms=_int_or_none(metadata.get("elapsed_ms")),
                 )
             self._remove_pending_tool(block)
-        self.transcript.append(CancelledBlock())
-        self.running = False
-        self.activity_visible = False
+        state.transcript.append(CancelledBlock())
+        state.running = False
+        state.activity_visible = False
 
 
 def _int_or_none(value: Any) -> int | None:
@@ -238,3 +251,6 @@ def _int_or_none(value: Any) -> int | None:
 def _int_or_default(value: Any, default: int) -> int:
     converted = _int_or_none(value)
     return default if converted is None else converted
+
+
+__all__ = ["ToolProjector"]

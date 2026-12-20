@@ -8,12 +8,13 @@ from pathlib import Path
 from typing import Any
 
 from tenon.core.contracts.messages import Message
-from tenon.session.persistence.memory_metadata import MemoryMetadataMixin
-from tenon.session.persistence.memory_recovery import MemoryRecoveryMixin
+from tenon.session.persistence import memory_metadata
+from tenon.session.persistence.memory_recovery import build_memory_recovery_report
 from tenon.session.persistence.models import (
     CompactionEntry,
     CompactionState,
     SessionQuery,
+    SessionRecoveryReport,
     SessionRef,
     SubagentRunRecord,
     UsageStats,
@@ -22,7 +23,7 @@ from tenon.session.persistence.subagent_records import fold_records
 from tenon.session.persistence.timestamps import now_iso
 
 
-class MemoryStore(MemoryRecoveryMixin, MemoryMetadataMixin):
+class MemoryStore:
     """内存后端(测试 / 一次性 headless 用),零文件系统依赖。"""
 
     def __init__(self) -> None:
@@ -58,6 +59,23 @@ class MemoryStore(MemoryRecoveryMixin, MemoryMetadataMixin):
         self._messages[session_id] = []
         self._subagent_records[session_id] = []
         return ref
+
+    def _ref_with_title(self, session_id: str) -> SessionRef:
+        return memory_metadata.ref_with_title(
+            self._sessions, self._messages, self._meta, session_id
+        )
+
+    def append_model_change(self, session_id: str, *, model: str = "", effort: str = "") -> None:
+        memory_metadata.append_model_change(self._sessions, session_id, model=model, effort=effort)
+
+    def set_meta(self, session_id: str, key: str, value: Any) -> None:
+        memory_metadata.set_meta(self._sessions, self._meta, session_id, key, value)
+
+    def get_meta(self, session_id: str, key: str) -> Any | None:
+        return memory_metadata.get_meta(self._meta, session_id, key)
+
+    def recovery_report(self, session_id: str) -> SessionRecoveryReport:
+        return build_memory_recovery_report(self._sessions, self._messages, session_id)
 
     def get(self, session_id: str) -> SessionRef | None:
         if session_id not in self._sessions:

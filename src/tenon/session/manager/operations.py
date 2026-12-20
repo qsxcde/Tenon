@@ -1,16 +1,14 @@
-"""Lifecycle operations delegated by ``SessionManager``."""
+"""Lifecycle operations service delegated by ``SessionManager``."""
 
 from __future__ import annotations
 
-import asyncio
-import inspect
 import uuid
 from dataclasses import replace
-from typing import TYPE_CHECKING
 
 from tenon.core.contracts.ports import ApprovalPolicy
 from tenon.core.orchestration.config import AgentLoopConfig
-from tenon.session.manager.host import SessionManagerHost
+from tenon.session.manager.registry import SessionRegistry
+from tenon.session.manager.state import SessionManagerState
 from tenon.session.persistence.codec import normalize_title
 from tenon.session.persistence.errors import SessionRecoveryError
 from tenon.session.persistence.models import (
@@ -21,51 +19,53 @@ from tenon.session.persistence.models import (
     SessionStore,
 )
 from tenon.session.runtime.state import RunPhase
-
-if TYPE_CHECKING:
-    from tenon.session.session import AgentSession
+from tenon.session.session import AgentSession
 
 
-class SessionManagerOperations(SessionManagerHost):
-    """Create, switch, fork, configure and close active sessions."""
+class SessionLifecycleService:
+    """Create, switch, fork, configure, list, and dispose resident sessions."""
+
+    def __init__(self, state: SessionManagerState, registry: SessionRegistry) -> None:
+        self._state = state
+        self._registry = registry
 
     def create(self, *, parent_session: str | None = None) -> AgentSession:
-        self._halt_current()
-        return self._adopt(
+        self._registry.halt_current()
+        return self._registry.adopt(
             str(uuid.uuid4()),
             defer_persistence=True,
             persistence_options={
                 "parent_session": parent_session,
-                "model": self._model,
-                "effort": self._effort,
+                "model": self._state.model,
+                "effort": self._state.effort,
             },
         )
 
     async def create_async(self, *, parent_session: str | None = None) -> AgentSession:
-        await self._halt_current_and_wait()
-        return self._adopt(
+        await self._registry.halt_current_and_wait()
+        return self._registry.adopt(
             str(uuid.uuid4()),
             defer_persistence=True,
             persistence_options={
                 "parent_session": parent_session,
-                "model": self._model,
-                "effort": self._effort,
+                "model": self._state.model,
+                "effort": self._state.effort,
             },
         )
 
     def switch(self, session_id: str) -> AgentSession:
-        self._halt_current()
+        self._registry.halt_current()
         self._ensure_session_exists(session_id)
-        return self._adopt(session_id)
+        return self._registry.adopt(session_id)
 
     async def switch_async(self, session_id: str) -> AgentSession:
-        await self._halt_current_and_wait()
+        await self._registry.halt_current_and_wait()
         self._ensure_session_exists(session_id)
-        return self._adopt(session_id)
+        return self._registry.adopt(session_id)
 
     def recovery_report(self, session_id: str) -> SessionRecoveryReport:
         """Inspect one persisted session without switching or running it."""
-        if self._store is None:
+        if self._state.store is None:
             return SessionRecoveryReport(
                 session_id,
                 "unavailable",
@@ -78,16 +78,16 @@ class SessionManagerOperations(SessionManagerHost):
                     ),
                 ),
             )
-        reporter = getattr(self._store, "recovery_report", None)
+        reporter = getattr(self._state.store, "recovery_report", None)
         if not callable(reporter):
             return SessionRecoveryReport(session_id, "healthy")
         return reporter(session_id)
 
     def _ensure_session_exists(self, session_id: str) -> None:
-        if self._store is None:
+        if self._state.store is None:
             return
         try:
-            exists = self._store.get(session_id)
+            exists = self._state.store.get(session_id)
         except (OSError, ValueError) as exc:
             report = self.recovery_report(session_id)
             if not report.can_continue:
@@ -105,18 +105,19 @@ class SessionManagerOperations(SessionManagerHost):
         normalized = normalize_title(title)
         if not normalized:
             raise ValueError("标题不能为空")
-        if self._store is None:
+        store = self._state.store
+        if store is None:
             raise ValueError("设置会话标题需要持久化会话")
-        if self._store.get(session_id) is None:
-            session = self._sessions.get(session_id)
+        if store.get(session_id) is None:
+            session = self._state.sessions.get(session_id)
             ensure_persisted = getattr(session, "ensure_persisted", None)
             if not callable(ensure_persisted):
                 raise ValueError(f"会话不存在: {session_id}")
             ensure_persisted()
-            if self._store.get(session_id) is None:
+            if store.get(session_id) is None:
                 raise ValueError(f"会话不存在: {session_id}")
-        self._store.set_meta(session_id, "name", normalized)
-        ref = self._store.get(session_id)
+        store.set_meta(session_id, "name", normalized)
+        ref = store.get(session_id)
         if ref is None:  # pragma: no cover - store contract guarantees the session
             raise ValueError(f"会话不存在: {session_id}")
         return ref.title
@@ -127,30 +128,26 @@ class SessionManagerOperations(SessionManagerHost):
 
     def fork(self, session_id: str, message_id: str | None = None) -> AgentSession:
         store = self._ensure_fork_source(session_id)
-        message_id = message_id or self._last_user_message_id(session_id)
-        self._halt_current()
+        message_id = message_id or self._registry.last_user_message_id(session_id)
+        self._registry.halt_current()
         new_id = str(uuid.uuid4())
         store.fork(session_id, message_id, new_id)
-        return self._adopt(new_id, previous_session_id=session_id)
+        return self._registry.adopt(new_id, previous_session_id=session_id)
 
-    async def fork_async(
-        self,
-        session_id: str,
-        message_id: str | None = None,
-    ) -> AgentSession:
+    async def fork_async(self, session_id: str, message_id: str | None = None) -> AgentSession:
         store = self._ensure_fork_source(session_id)
-        message_id = message_id or self._last_user_message_id(session_id)
-        await self._halt_current_and_wait()
+        message_id = message_id or self._registry.last_user_message_id(session_id)
+        await self._registry.halt_current_and_wait()
         new_id = str(uuid.uuid4())
         store.fork(session_id, message_id, new_id)
-        return self._adopt(new_id, previous_session_id=session_id)
+        return self._registry.adopt(new_id, previous_session_id=session_id)
 
     def _ensure_fork_source(self, session_id: str) -> SessionStore:
-        if self._store is None:
+        if self._state.store is None:
             raise ValueError("分叉需要持久化会话(当前无会话存储)")
-        if self._store.get(session_id) is None:
+        if self._state.store.get(session_id) is None:
             raise ValueError(f"会话不存在: {session_id}")
-        return self._store
+        return self._state.store
 
     def replace_config(
         self,
@@ -161,24 +158,24 @@ class SessionManagerOperations(SessionManagerHost):
         context_window: int | None = None,
         policy: ApprovalPolicy | None = None,
     ) -> None:
-        self._halt_current()
-        self._config = config
+        state = self._state
+        self._registry.halt_current()
+        state.config = config
         if policy is not None:
-            self._policy = policy
-        self._model, self._effort = model, effort
+            state.policy = policy
+        state.model, state.effort = model, effort
         context_window = self._config_context_window(config, context_window)
         if context_window is not None:
             if type(context_window) is not int or context_window < 1:
                 raise ValueError("context_window must be positive")
-            self._context_window = context_window
-        for session in self._sessions.values():
+            state.context_window = context_window
+        for session in state.sessions.values():
             session.replace_config(config, policy=policy)
             if context_window is not None:
                 session.set_context_window(context_window)
             session.update_persistence_options(model=model, effort=effort)
-        store, current_id = self._store, self._current_id
-        if store is not None and current_id is not None and self._can_write_model_change():
-            store.append_model_change(current_id, model=model, effort=effort)
+        if state.store is not None and state.current_id is not None and self._can_write_model():
+            state.store.append_model_change(state.current_id, model=model, effort=effort)
 
     @staticmethod
     def _config_context_window(
@@ -190,12 +187,13 @@ class SessionManagerOperations(SessionManagerHost):
         value = getattr(getattr(config, "model", None), "context_window", None)
         return value if type(value) is int and value > 0 else None
 
-    def _can_write_model_change(self) -> bool:
+    def _can_write_model(self) -> bool:
+        current = self._registry.current
         return bool(
-            self._store is not None
-            and self._current_id is not None
-            and self.current is not None
-            and self.current.is_persisted
+            self._state.store is not None
+            and self._state.current_id is not None
+            and current is not None
+            and current.is_persisted
         )
 
     async def replace_config_async(
@@ -207,7 +205,7 @@ class SessionManagerOperations(SessionManagerHost):
         context_window: int | None = None,
         policy: ApprovalPolicy | None = None,
     ) -> None:
-        await self._halt_current_and_wait()
+        await self._registry.halt_current_and_wait()
         self.replace_config(
             config,
             model=model,
@@ -217,61 +215,23 @@ class SessionManagerOperations(SessionManagerHost):
         )
 
     def dispose(self, session_id: str) -> None:
-        session = self._sessions.pop(session_id, None)
-        self._session_access.pop(session_id, None)
+        session = self._state.sessions.pop(session_id, None)
+        self._state.session_access.pop(session_id, None)
         if session is not None:
             session.abort()
-        if self._current_id == session_id:
-            self._current_id = None
-
-    async def close(self) -> None:
-        if self._close_task is None:
-            self._closed = True
-            self._close_task = asyncio.create_task(self._close_resources())
-        await asyncio.shield(self._close_task)
-
-    async def _close_resources(self) -> None:
-        for session in self._sessions.values():
-            await self._wait_session(session)
-        close_summarizer = getattr(self._summarizer, "aclose", None)
-        if callable(close_summarizer):
-            result = close_summarizer()
-            if inspect.isawaitable(result):
-                await result
-        if self._runtime_closer is not None:
-            result = self._runtime_closer()
-            if inspect.isawaitable(result):
-                await result
-
-    @staticmethod
-    async def _wait_session(session: AgentSession) -> None:
-        cancel_and_wait = getattr(session, "cancel_and_wait", None)
-        if callable(cancel_and_wait):
-            result = cancel_and_wait()
-            if inspect.isawaitable(result):
-                await result
-        else:
-            session.abort()
-
-    def close_sync(self) -> asyncio.Task[None] | None:
-        try:
-            asyncio.get_running_loop()
-        except RuntimeError:
-            asyncio.run(self.close())
-            return None
-        return asyncio.create_task(self.close())
+        if self._state.current_id == session_id:
+            self._state.current_id = None
 
     def list(self, query: SessionQuery | None = None) -> list[SessionRef]:
         """List persisted sessions and overlay status for resident sessions."""
-        if self._store is None:
+        if self._state.store is None:
             return []
         storage_query = query.without_status() if query is not None else None
-        refs = self._store.list(storage_query)
+        refs = self._state.store.list(storage_query)
         result: list[SessionRef] = []
         for ref in refs:
-            session = self._sessions.get(ref.id)
-            status = self._runtime_status(session)
-            enriched = replace(ref, status=status)
+            session = self._state.sessions.get(ref.id)
+            enriched = replace(ref, status=self._runtime_status(session))
             if query is None or query.matches(enriched):
                 result.append(enriched)
         return result
@@ -282,11 +242,10 @@ class SessionManagerOperations(SessionManagerHost):
             return "idle"
         if session.is_running:
             return "running"
-        outcome = session.last_outcome
-        phase = getattr(outcome, "phase", None)
+        phase = getattr(session.last_outcome, "phase", None)
         if phase in {RunPhase.COMPLETED, RunPhase.FAILED, RunPhase.CANCELLED}:
             return phase.value
         return "idle"
 
 
-__all__ = ["SessionManagerOperations"]
+__all__ = ["SessionLifecycleService"]

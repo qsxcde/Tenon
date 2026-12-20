@@ -2,11 +2,16 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
+
+from ..app_state import TuiAppState
 from .dispatch import TuiCommandDispatcher
 from .fuzzy import fuzzy_rank
 from .parser import Command, Literal, UnknownCommand, parse
 from .registry import _COMMANDS
-from .suggestions import _MAX_SUGGESTIONS, _SUGGESTION_WINDOW, TuiSuggestionRenderMixin
+from .suggestions import _MAX_SUGGESTIONS, _SUGGESTION_WINDOW, TuiSuggestionRenderer
+
+__all__ = ["_SUGGESTION_WINDOW", "TuiInteractionCoordinator"]
 
 _PICKER_HINTS = {
     "provider": "/provider <name>: 切换模型提供方",
@@ -17,20 +22,43 @@ _PICKER_HINTS = {
 }
 
 
-class TuiInteractionCoordinator(TuiCommandDispatcher, TuiSuggestionRenderMixin):
+class TuiInteractionCoordinator:
+    """负责输入解析、模糊补全、内联选择器与登录密钥提交流程。"""
+
+    def __init__(
+        self,
+        state: TuiAppState,
+        *,
+        handlers: dict[str, Callable[[Command], None]],
+        schedule_render: Callable[[], None],
+        run_conversation: Callable[..., None],
+        begin_login: Callable[[str], None],
+        end_login: Callable[[], None],
+        apply_config: Callable[..., bool],
+        refresh_model_capabilities: Callable[[str | None, str, str], None],
+    ) -> None:
+        self._state = state
+        self._schedule_render = schedule_render
+        self._run_conversation = run_conversation
+        self._begin_login = begin_login
+        self._end_login = end_login
+        self._apply_config = apply_config
+        self._refresh_model_capabilities = refresh_model_capabilities
+        self.dispatcher = TuiCommandDispatcher(
+            state,
+            handlers=handlers,
+            schedule_render=schedule_render,
+        )
+        self.suggestion_renderer = TuiSuggestionRenderer(
+            state,
+            current_picker_value=self.current_picker_value,
+        )
+
     # -- 模糊补全 / 选择器(T-45)------------------------------------------
 
-    def _suggestion_context(self, text: str) -> tuple[str, list[str]] | None:
-        """返回 (查询前缀, 候选列表):命令名补全或 /provider 等选择器候选。
-
-        - ``/pro`` → 命令名候选;单独 ``/`` → 空查询展示全量命令(D2);
-        - ``/provider dee`` → provider 候选;``/provider ``(仅尾随空格)→
-          空查询展示全量候选(D4);
-        - ``/skills dee`` → 技能名候选(输入框补全,skills-system);
-        - 非 ``/`` 起始或无候选 → None(不弹浮层);
-        - 登录态(/login 密钥输入)恒不弹浮层(tui-login-command)。
-        """
-        if self._login_pending is not None:
+    def suggestion_context(self, text: str) -> tuple[str, list[str]] | None:
+        """返回 (查询前缀, 候选列表):命令名补全或 /provider 等选择器候选。"""
+        if self._state.login_pending is not None:
             return None
         if not text.startswith("/"):
             return None
@@ -47,206 +75,211 @@ class TuiInteractionCoordinator(TuiCommandDispatcher, TuiSuggestionRenderMixin):
             return name, candidates
         if name in ("provider", "model", "effort", "login", "skills", "sessions"):
             # 有空格:选择器候选(rest 可为空 = 全量候选)。
-            return rest, self._picker_candidates(name)
+            return rest, self.picker_candidates(name)
         return None
 
-    def _picker_candidates(self, name: str) -> list[str]:
+    def picker_candidates(self, name: str) -> list[str]:
         """picker 值候选:model 按当前 provider 过滤(组合根注入 provider→模型表);
         login 与 provider 同表(候选 = 全部 provider);skills 为已加载技能名。"""
+        state = self._state
         if name == "model":
-            by_provider = self._candidates.get("model", {})
-            return list(by_provider.get(self._provider, []))
+            by_provider = state.candidates.get("model", {})
+            return list(by_provider.get(state.provider, []))
         if name == "login":
-            return list(self._candidates.get("login", []) or self._candidates.get("provider", []))
+            return list(state.candidates.get("login", []) or state.candidates.get("provider", []))
         if name == "skills":
-            return [s.name for s in self._skills]
+            return [s.name for s in state.skills]
         if name == "sessions":
             # 会话选择器候选 = 会话 id(唯一、切换用;展示串经 _value_label)。
-            return [ref.id for ref in self._manager.list()]
-        return list(self._candidates.get(name, []))
+            return [ref.id for ref in state.manager.list()]
+        return list(state.candidates.get(name, []))
 
-    def _on_input_changed(self, text: str) -> None:
-        self._last_text = text
-        if self._suppress_next_suggestions:
+    def render_suggestions(self) -> None:
+        self.suggestion_renderer.render()
+
+    def on_input_changed(self, text: str) -> None:
+        state = self._state
+        state.last_text = text
+        if state.suppress_next_suggestions:
             # 确认填入引发的异步变更通知:收起浮层、跳过本次计算(D1)。
-            self._suppress_next_suggestions = False
-            self._suggestions = []
-            self._backend.set_suggestions([])
+            state.suppress_next_suggestions = False
+            state.suggestions = []
+            state.backend.set_suggestions([])
             return
-        ctx = self._suggestion_context(text)
-        self._suggestion_kind = "command" if " " not in text else "value"
+        ctx = self.suggestion_context(text)
+        state.suggestion_kind = "command" if " " not in text else "value"
         if ctx is None:
-            self._suggestions = []
-            self._backend.set_suggestions([])
+            state.suggestions = []
+            state.backend.set_suggestions([])
             return
         prefix, candidates = ctx
         if not candidates:
-            self._suggestions = []
-            self._backend.set_suggestions([])
+            state.suggestions = []
+            state.backend.set_suggestions([])
             return
         ranked = fuzzy_rank(prefix, candidates)
-        self._suggestions = [name for name, _ in ranked][:_MAX_SUGGESTIONS]
-        self._suggestion_index = 0
-        self._render_suggestions()
+        state.suggestions = [name for name, _ in ranked][:_MAX_SUGGESTIONS]
+        state.suggestion_index = 0
+        self.suggestion_renderer.render()
 
-    def _on_suggestion_navigate(self, delta: int) -> None:
-        if not self._suggestions:
+    def on_suggestion_navigate(self, delta: int) -> None:
+        state = self._state
+        if not state.suggestions:
             return
-        self._suggestion_index = (self._suggestion_index + delta) % len(self._suggestions)
-        self._render_suggestions()
+        state.suggestion_index = (state.suggestion_index + delta) % len(state.suggestions)
+        self.suggestion_renderer.render()
 
-    def _on_suggestion_confirm(self) -> None:
-        if not self._suggestions:
+    def on_suggestion_confirm(self) -> None:
+        state = self._state
+        if not state.suggestions:
             return
-        name = self._suggestions[self._suggestion_index]
-        typed = self._last_text[1:].partition(" ")[0]
-        self._suggestions = []
-        self._backend.set_suggestions([])
+        name = state.suggestions[state.suggestion_index]
+        typed = state.last_text[1:].partition(" ")[0]
+        state.suggestions = []
+        state.backend.set_suggestions([])
         # 已输完整命令名(候选与输入一致)时直接执行:否则填入同名文本会让补全浮层
         # 重新激活,Enter 被反复消费为补全确认,无参命令永远无法提交。
-        if self._suggestion_kind == "command" and typed == name:
-            self._suppress_next_suggestions = True
-            self._backend.set_input_text("")
+        if state.suggestion_kind == "command" and typed == name:
+            state.suppress_next_suggestions = True
+            state.backend.set_input_text("")
             if _COMMANDS[name].picker:
-                self._open_inline_picker(name)
+                self.open_inline_picker(name)
             else:
-                self._dispatch_command(Command(name, ()))
+                self.dispatcher.dispatch(Command(name, ()))
             self._schedule_render()
             return
         # picker 命令的命令名确认 → 进入内联选择(输入框填 "/kind " 弹候选浮层)。
-        if self._suggestion_kind == "command" and _COMMANDS[name].picker:
-            self._open_inline_picker(name)
+        if state.suggestion_kind == "command" and _COMMANDS[name].picker:
+            self.open_inline_picker(name)
             return
         # picker 命令的候选值确认 → 直接生效(不填回输入框)。
-        cmd_name = self._last_text[1:].partition(" ")[0]
+        cmd_name = state.last_text[1:].partition(" ")[0]
         spec = _COMMANDS.get(cmd_name)
-        if self._suggestion_kind == "value" and spec is not None and spec.picker:
-            self._suppress_next_suggestions = True
-            self._backend.set_input_text("")
+        if state.suggestion_kind == "value" and spec is not None and spec.picker:
+            state.suppress_next_suggestions = True
+            state.backend.set_input_text("")
             if cmd_name == "login":
                 # /login:选中 provider 即进入密钥输入态(不是配置切换)。
                 self._begin_login(name)
             elif cmd_name == "sessions":
                 # /sessions 值确认:切换到所选会话(订阅跟随既有,切换无感)。
-                self._cmd_sessions(Command("sessions", (name,)))
+                self.dispatcher.dispatch(Command("sessions", (name,)))
             elif self._apply_config(**self._picker_apply_kwargs(cmd_name, name)):
                 if cmd_name == "provider":
-                    self._provider = name
+                    state.provider = name
             self._schedule_render()
             return
-        if self._suggestion_kind == "value" and cmd_name == "skills":
-            # /skills 值候选确认:填入 "/skills <name>",再次 Enter 即加载
-            # (技能名补全候选,skills-system)。
-            self._suppress_next_suggestions = True
-            self._backend.set_input_text(f"/skills {name}")
+        if state.suggestion_kind == "value" and cmd_name == "skills":
+            # /skills 值候选确认:填入 "/skills <name>",再次 Enter 即加载。
+            state.suppress_next_suggestions = True
+            state.backend.set_input_text(f"/skills {name}")
             return
         # 置位后再填入:set_input_text 引发的异步变更通知将被抑制,浮层不重弹(D1)。
-        self._suppress_next_suggestions = True
-        self._backend.set_input_text(f"/{name}")
+        state.suppress_next_suggestions = True
+        state.backend.set_input_text(f"/{name}")
 
     # -- 内联选择(/provider /model /effort)--------------------------------
 
-    def _open_inline_picker(self, kind: str) -> None:
-        """无参 picker 命令 → 输入框填 ``/kind `` 弹候选浮层(与命令补全同款 UX:
-        ↑↓ 导航、键入过滤、Enter 生效、Esc 收起)。候选缺失或未注入对应回调时
-        回退用法提示(login 依赖密钥保存器,其余依赖端口重建器)。"""
-        if not self._picker_candidates(kind):
-            self.model.append_info(_PICKER_HINTS[kind])
+    def open_inline_picker(self, kind: str) -> None:
+        """无参 picker 命令 → 输入框填 ``/kind `` 弹候选浮层。"""
+        state = self._state
+        if not self.picker_candidates(kind):
+            state.model.append_info(_PICKER_HINTS[kind])
             self._schedule_render()
             return
-        if kind == "login" and self._save_key is None:
-            self.model.append_info("当前环境不支持保存密钥(未注入密钥保存器)")
+        if kind == "login" and state.save_key is None:
+            state.model.append_info("当前环境不支持保存密钥(未注入密钥保存器)")
             self._schedule_render()
             return
-        if kind != "login" and kind != "sessions" and self._rebuild_ports is None:
+        if kind != "login" and kind != "sessions" and state.rebuild_ports is None:
             # sessions 是会话切换选择器,不依赖端口重建器(仅需会话存储)。
-            self.model.append_info(_PICKER_HINTS[kind])
+            state.model.append_info(_PICKER_HINTS[kind])
             self._schedule_render()
             return
-        self._backend.set_input_text(f"/{kind} ")
+        state.backend.set_input_text(f"/{kind} ")
 
     def _picker_apply_kwargs(self, kind: str, value: str) -> dict[str, str | None]:
         """值确认的热切换参数:model/effort 锁定当前 provider(候选按 provider 分表)。"""
         if kind == "provider":
             return {"provider": value}
-        return {"provider": self._provider or None, kind: value}
+        return {"provider": self._state.provider or None, kind: value}
 
-    def _current_picker_value(self) -> str:
+    def current_picker_value(self) -> str:
         """值语境当前生效值(浮层 ✓ 标记):按输入中的命令名取状态栏/装配记录。"""
-        cmd_name = self._last_text[1:].partition(" ")[0]
+        state = self._state
+        cmd_name = state.last_text[1:].partition(" ")[0]
         if cmd_name == "model":
-            return self.model.status.model
+            return state.model.status.model
         if cmd_name == "effort":
-            return self.model.status.effort
+            return state.model.status.effort
         if cmd_name == "provider":
-            return self._provider
+            return state.provider
         return ""
 
     # -- 输入 / 打断 / 退出 ------------------------------------------------
 
-    def _submit(self, text: str) -> None:
-        """输入框提交:先经命令解析——命令就地执行,字面量发起对话。
-
-        登录态(/login 密钥输入)优先:提交内容即密钥,走保存分支。
-        """
-        if not self._accepting_input:
+    def submit(self, text: str) -> None:
+        """输入框提交:先经命令解析——命令就地执行,字面量发起对话。"""
+        state = self._state
+        if not state.accepting_input:
             return
         raw_text = text
         text = text.strip()
         if not text:
             return
-        if self.model.running or self._task_active:
+        if state.model.running or state.task_active:
             # Keep the composer draft intact so a user can submit it after the
             # current run finishes, while making the reason actionable.
-            self._backend.set_input_text(text)
-            self.model.append_info("当前任务仍在运行，请等待或按 Esc 取消")
+            state.backend.set_input_text(text)
+            state.model.append_info("当前任务仍在运行，请等待或按 Esc 取消")
             self._schedule_render()
             return
-        if self._login_pending is not None:
+        if state.login_pending is not None:
             self._submit_login_key(text)
             return
         # Preserve command-only whitespace to distinguish ``/name`` from ``/name   ``.
         command_text = raw_text.lstrip() if raw_text.lstrip().startswith("/") else text
         parsed = parse(command_text, _COMMANDS)
         if isinstance(parsed, Literal):
-            self._run_conversation(parsed.text, mode=self._task_mode)
+            self._run_conversation(parsed.text, mode=state.task_mode)
         elif isinstance(parsed, UnknownCommand):
-            self.model.append_info(f"未知命令: /{parsed.name}(输入 /help 查看可用命令)")
+            state.model.append_info(f"未知命令: /{parsed.name}(输入 /help 查看可用命令)")
             self._schedule_render()
         else:
-            self._dispatch_command(parsed)
+            self.dispatcher.dispatch(parsed)
 
     def _submit_login_key(self, key: str) -> None:
         """登录态提交:经组合根注入的保存器写 .env + 热切换;空值提示停留。"""
-        provider = self._login_pending
-        if provider is None:  # 理论不可达:_submit 已按登录态分派
+        state = self._state
+        provider = state.login_pending
+        if provider is None:  # 理论不可达:submit 已按登录态分派
             return
         if not key:
-            self.model.append_info("密钥不能为空")
+            state.model.append_info("密钥不能为空")
             self._schedule_render()
             return
-        if self._save_key is None:
+        if state.save_key is None:
             self._end_login()
-            self.model.append_info("当前环境不支持保存密钥(未注入密钥保存器)")
+            state.model.append_info("当前环境不支持保存密钥(未注入密钥保存器)")
             self._schedule_render()
             return
         try:
-            new_model, new_effort = self._save_key(provider, key)
+            new_model, new_effort = state.save_key(provider, key)
         except ValueError as exc:
             self._end_login()
-            self.model.append_info(str(exc))
+            state.model.append_info(str(exc))
             self._schedule_render()
             return
         except OSError as exc:
             self._end_login()
-            self.model.append_info(f"保存失败:{exc}")
+            state.model.append_info(f"保存失败:{exc}")
             self._schedule_render()
             return
         self._end_login()
-        self.model.status.model = new_model
-        self.model.status.effort = new_effort
+        state.model.status.model = new_model
+        state.model.status.effort = new_effort
         self._refresh_model_capabilities(provider, new_model, new_effort)
-        self._provider = provider
-        self._configured_providers.add(provider)
-        self.model.append_info(f"已保存 {provider.upper()}_API_KEY 并切换到 {provider}")
+        state.provider = provider
+        state.configured_providers.add(provider)
+        state.model.append_info(f"已保存 {provider.upper()}_API_KEY 并切换到 {provider}")
         self._schedule_render()
